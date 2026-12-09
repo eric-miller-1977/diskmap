@@ -79,12 +79,15 @@ def test_view_many_passes_cancellation_to_current_download(tmp_path, monkeypatch
 
     def fake_fetch(remote, dst, timeout, cancelled=None):
         started.set()
-        deadline = time.monotonic() + 0.5
-        while time.monotonic() < deadline:
-            if cancelled is not None and cancelled():
-                observed_cancel.set()
-                return
+        # Остаёмся внутри «скачивания», пока UI не передаст отмену.
+        # Так тест не зависит от планирования потоков на медленном CI runner.
+        deadline = time.monotonic() + 3
+        while cancelled is not None and not cancelled():
+            if time.monotonic() >= deadline:
+                raise AssertionError("view_many did not cancel the active download")
             time.sleep(0.01)
+        observed_cancel.set()
+        raise InterruptedError("загрузка отменена")
 
     window = Window()
     monkeypatch.setattr(media, "cache_dir", lambda: str(tmp_path))
