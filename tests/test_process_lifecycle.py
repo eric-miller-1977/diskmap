@@ -90,6 +90,7 @@ def test_view_many_passes_cancellation_to_current_download(tmp_path, monkeypatch
         raise InterruptedError("загрузка отменена")
 
     window = Window()
+    monkeypatch.setattr(media, "SSH_HOST", "test-host")
     monkeypatch.setattr(media, "cache_dir", lambda: str(tmp_path))
     monkeypatch.setattr(media, "add_line", lambda *args, **kwargs: None)
     monkeypatch.setattr(media, "fetch_to_cache", fake_fetch)
