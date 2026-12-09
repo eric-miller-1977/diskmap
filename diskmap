@@ -1908,7 +1908,7 @@ def copy_option_error(options=None):
 PARTIAL_DIR = ".rsync-partial"           # недокачанное лежит тут, а не под настоящим именем
 MOVE_LEFT = "__diskmap_left__"
 MOVE_FAST = "__diskmap_fast__"
-PROG_RE = re.compile(r"^\s*([\d,]+)\s+(\d+)%")
+PROG_RE = re.compile(r"^\s*([\d,]+)B?\s+(\d+)%")
 RSYNC_SUMMARY_RE = re.compile(r"^(?:sent [\d,]+ bytes\s+received |total size is )")
 SKIP_LINES = ("sending incremental file list", "building file list", "created directory ")
 
