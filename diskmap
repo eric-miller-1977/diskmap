@@ -712,7 +712,7 @@ class Preview:
         auth = f"{quote(user, safe='')}@" if user and user.lower() != "none" else ""
         port_part = f":{port}" if port and port != "22" else ""
         # FFmpeg/libssh декодирует percent-encoding в пути ровно один раз.
-        url = f"sftp://{auth}{host}{port_part}{quote(remote, safe='/')}"
+        url = f"sftp://{auth}{host}{port_part}{quote(remote, safe='/', errors='surrogateescape')}"
         input_opts = ["-private_key", key_path] if key_path else []
         return url, input_opts
 
