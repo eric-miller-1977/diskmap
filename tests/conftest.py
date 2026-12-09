@@ -1,8 +1,6 @@
-"""Shared fixtures for the diskmap test suite."""
-import importlib.machinery
-import importlib.util
+"""Shared fixtures for the modular diskmap test suite."""
+import importlib
 import os
-import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,9 +8,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULE_NAME = "diskmap_under_test"
 
-# Import with deterministic configuration, regardless of the user's shell env.
 _DEFAULT_ENV = {
     "DISKMAP_HOST": "",
     "DISKMAP_MOUNT": "/mnt/diskmap-tests",
@@ -36,38 +32,38 @@ _DEFAULT_ENV = {
 }
 
 with patch.dict(os.environ, _DEFAULT_ENV):
-    loader = importlib.machinery.SourceFileLoader(
-        MODULE_NAME, str(ROOT / "diskmap")
-    )
-    spec = importlib.util.spec_from_loader(MODULE_NAME, loader)
-    diskmap = importlib.util.module_from_spec(spec)
-    sys.modules[MODULE_NAME] = diskmap
-    loader.exec_module(diskmap)
+    import diskmap_lib as diskmap
+    from diskmap_lib import config, common, media, archives, tree, dialogs, operations
+    app_module = importlib.import_module("diskmap_lib.app")
 
 
 @pytest.fixture
 def dm():
-    """The imported diskmap module."""
+    """The public package facade."""
     return diskmap
 
 
 @pytest.fixture(autouse=True)
 def reset_runtime_state(tmp_path, monkeypatch):
-    """Keep global task state and environment isolated between tests."""
+    """Keep global task state and module-local configuration isolated per test."""
     diskmap.JOBS.clear()
     diskmap.NOTES.clear()
+    diskmap.PLAYING.clear()
     diskmap.TIMES.clear()
     diskmap.AUTO_RESCAN.clear()
     diskmap.SORT.update(mode="name", rev=False)
 
-    monkeypatch.setattr(diskmap, "SSH_HOST", "")
-    monkeypatch.setattr(diskmap, "MOUNT", "/mnt/diskmap-tests")
-    monkeypatch.setattr(diskmap, "RSYNC_OPTS", ["-rlt"])
+    for module in (config, common, media, archives, tree, dialogs, operations, app_module):
+        monkeypatch.setattr(module, "SSH_HOST", "")
+    for module in (config, common, tree, dialogs, operations):
+        monkeypatch.setattr(module, "MOUNT", "/mnt/diskmap-tests")
+    monkeypatch.setattr(operations, "RSYNC_OPTS", ["-rlt"])
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
 
     yield
 
     diskmap.JOBS.clear()
     diskmap.NOTES.clear()
+    diskmap.PLAYING.clear()
     diskmap.TIMES.clear()
     diskmap.AUTO_RESCAN.clear()

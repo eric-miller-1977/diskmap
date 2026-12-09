@@ -1,4 +1,6 @@
 """Regression and safety tests for rsync command handling."""
+
+from diskmap_lib import operations
 import shlex
 import time
 
@@ -65,8 +67,8 @@ def test_extract_status_shows_bytes_speed_percentage_and_eta(dm):
 
 
 def test_copy_argv_uses_local_sources_when_ssh_is_disabled(dm, tmp_path):
-    dm.SSH_HOST = ""
-    dm.RSYNC_OPTS = ["-rlt"]
+    operations.SSH_HOST = ""
+    operations.RSYNC_OPTS = ["-rlt"]
 
     argv = dm.copy_argv(["/source/a file.bin"], str(tmp_path / "dest"))
 
@@ -79,7 +81,7 @@ def test_copy_argv_uses_local_sources_when_ssh_is_disabled(dm, tmp_path):
 
 
 def test_copy_argv_uses_ssh_for_remote_sources(dm, tmp_path):
-    dm.SSH_HOST = "raspberry"
+    operations.SSH_HOST = "raspberry"
 
     argv = dm.copy_argv(["/mnt/disk one/файл.bin"], str(tmp_path / "dest"))
 
