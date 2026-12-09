@@ -1,0 +1,3647 @@
+#!/usr/bin/env python3
+"""diskmap — TUI-браузер папок на дисках (локально или по SSH)."""
+import curses
+import hashlib
+import json
+import locale
+import os
+import posixpath
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+
+os.environ.setdefault("ESCDELAY", "25")
+try:
+    locale.setlocale(locale.LC_ALL, "")
+except locale.Error:
+    pass                                   # локаль недоступна — работаем с C
+
+
+def env_choice(name, allowed, default):
+    value = os.environ.get(name, default).strip().lower()
+    return value if value in allowed else default
+
+
+def env_num(name, default, cast=float):
+    """Число из переменной окружения; мусор или пусто — значение по умолчанию."""
+    try:
+        return cast(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return cast(default)
+
+
+def env_split(name, default=""):
+    """shlex.split переменной окружения; незакрытая кавычка — пустой список."""
+    try:
+        return shlex.split(os.environ.get(name, default))
+    except ValueError:
+        return []
+
+
+SSH_HOST = os.environ.get("DISKMAP_HOST", "raspberry")
+MOUNT_DIR = os.environ.get("DISKMAP_MOUNT", "/mnt")
+MOUNT = MOUNT_DIR.rstrip("/")
+EXCLUDE = {"lost+found", "_next"}
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+MPV_FLAGS = ["--cache=yes", "--demuxer-max-bytes=300MiB", "--demuxer-max-back-bytes=150MiB"]
+MPV_EXTRA = env_split("DISKMAP_MPV_OPTS")   # свои опции mpv
+
+STREAM = env_choice("DISKMAP_STREAM", ("sftp", "cat"), "sftp")
+PLAYLIST_MODE = env_choice("DISKMAP_PLAYLIST", ("m3u", "argv"), "m3u")
+
+CLIP_CMD = os.environ.get("DISKMAP_CLIP", "").strip()   # своя команда буфера обмена
+CLIP_TIMEOUT = env_num("DISKMAP_CLIP_TIMEOUT", 5)
+
+CMD_TIMEOUT = env_num("DISKMAP_TIMEOUT", 0) or None   # 0 = без таймаута
+FETCH_TIMEOUT = env_num("DISKMAP_FETCH_TIMEOUT", 120)
+CACHE_LIMIT = env_num("DISKMAP_CACHE_MB", 200, int) * 1024 * 1024
+CACHE_AGE = 7 * 86400
+TEMP_PREFIXES = (".part-", "log-", "playlist-", "clip-", "rename-")
+KEEP_LOG = bool(os.environ.get("DISKMAP_KEEP_LOG"))   # сохранять логи mpv для разбора
+
+EXTRACT_DEFAULT = os.environ.get("DISKMAP_EXTRACT", "~/Downloads")   # папка для распаковки
+
+PREVIEW_MAX = env_num("DISKMAP_PREVIEW_MB", 10, int) * 1024 * 1024   # лимит размера
+PREVIEW_DELAY = 0.25                                       # debounce, сек
+PREVIEW_OUT = os.environ.get("DISKMAP_PREVIEW_OUT", "")    # kitty / sixel / x11 / wayland …
+PREVIEW_FRAC = 0.6                                         # доля ширины под дерево
+PREVIEW_SEEK = os.environ.get("DISKMAP_PREVIEW_SEEK", "50%").strip()   # "50%" или секунды
+THUMB_TAG = "thumb" + re.sub(r"\W", "", PREVIEW_SEEK) + "-"            # смена настройки — новый кэш
+PREVIEW_VIDEO_TIMEOUT = env_num("DISKMAP_PREVIEW_VIDEO_TIMEOUT", 30)
+
+NO_COLOR = bool(os.environ.get("NO_COLOR"))        # NO_COLOR=1 — только маркеры, без атрибутов
+BOLD = bool(os.environ.get("DISKMAP_BOLD"))        # DISKMAP_BOLD=1 — вернуть жирность
+ATTR_SEL = 0                                       # строка под курсором
+ATTR_VIS = 0                                       # строка в визуальном выделении
+ATTR_DIR = 0                                       # каталог
+
+TXT_EXT = {"txt", "md"}
+MEDIA_EXT = {
+    "mkv", "mp4", "webm", "avi", "mov", "m4v", "ts", "m2ts", "wmv", "flv", "mpg",
+    "mpeg", "ogv", "mp3", "flac", "ogg", "opus", "m4a", "wav", "aac", "wma", "ape", "mka",
+}
+IMAGE_EXT = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff", "tif"}
+AUDIO_EXT = {"mp3", "flac", "ogg", "opus", "m4a", "wav", "aac", "wma", "ape", "mka"}
+VIDEO_EXT = MEDIA_EXT - AUDIO_EXT                 # для них показываем кадр через ffmpeg
+
+EXIT_MARK = "__diskmap_rc__"
+NOTES = []      # предупреждения последних команд
+PLAYING = []    # процессы текущего воспроизведения
+JOBS = []       # фоновые задачи: распаковка, перемещение, копирование и удаление
+AUTO_RESCAN = []  # итоги фоновых изменений: после них дерево перечитывается само
+
+TIMES = {}      # путь → (mtime, btime); у нескольких дисков: свежайший mtime, ранний btime
+SORT_MODES = ("name", "mtime", "btime")
+SORT_LABEL = {"name": "имя", "mtime": "изменён", "btime": "добавлен"}
+SORT = {"mode": "name", "rev": False}
+SORT_KEY = f"{SSH_HOST}:__sort__"
+
+KEY_DOWN = ("j", "KEY_DOWN")
+KEY_UP = ("k", "KEY_UP")
+KEY_OPEN = ("l", "\n", "\r", "KEY_ENTER", "KEY_RIGHT")
+KEY_BACK = ("h", "KEY_LEFT")
+KEY_VIS = ("V", "v")
+
+# ---------- мелкие помощники ----------
+
+def ext(name):
+    return os.path.splitext(name)[1].lower().lstrip(".")
+
+
+def first_disk(disks, path):
+    ds = disks.get(path)
+    return min(ds) if ds else None
+
+
+def navigate(key, cur, n, view):
+    """Новая позиция курсора для клавиш перемещения, иначе None."""
+    if key in KEY_DOWN:
+        return min(cur + 1, n - 1)
+    if key in KEY_UP:
+        return max(cur - 1, 0)
+    if key == "KEY_NPAGE":
+        return min(cur + view, n - 1)
+    if key == "KEY_PPAGE":
+        return max(cur - view, 0)
+    if key == "g":
+        return 0
+    if key == "G":
+        return n - 1
+    return None
+
+
+def start(argv, **kw):
+    """Popen отдельной сессией. Возвращает (процесс, '') или (None, текст ошибки)."""
+    try:
+        return subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                start_new_session=True, **kw), ""
+    except FileNotFoundError as e:
+        return None, f"не найдена программа: {e.filename}"
+    except OSError as e:
+        return None, f"не удалось запустить: {e}"
+
+
+def _unlink(p):
+    try:
+        os.unlink(p)
+    except OSError:
+        pass
+
+# ---------- выполнение команд ----------
+
+def run(cmd, timeout=CMD_TIMEOUT):
+    """Stdout команды. RuntimeError — сбой транспорта; rc != 0 — предупреждение в NOTES."""
+    if SSH_HOST:
+        inner = cmd + "\n" + f"printf '{EXIT_MARK}%s\\n' \"$?\" >&2"
+        argv = ["ssh", *SSH_OPTS, SSH_HOST, "sh -c " + shlex.quote(inner)]
+    else:
+        argv = ["sh", "-c", cmd]
+    try:
+        p = subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"команда не завершилась за {timeout:.0f} с")
+    except OSError as e:
+        raise RuntimeError(f"не удалось запустить {argv[0]}: {e}")
+
+    out = p.stdout.decode(errors="surrogateescape")
+    err = p.stderr.decode(errors="surrogateescape")
+    if SSH_HOST:
+        head, mark, tail = err.rpartition(EXIT_MARK)
+        if not mark:                      # маркера нет — до команды дело не дошло
+            raise RuntimeError(err.strip() or f"ssh вернул {p.returncode}, хост не ответил")
+        err = head
+        try:
+            rc = int(tail.strip())
+        except ValueError:
+            rc = p.returncode
+    else:
+        rc = p.returncode
+    if rc:
+        first = err.strip().splitlines()
+        NOTES.append(first[0] if first else f"команда завершилась с кодом {rc}")
+    return out
+
+
+def take_notes():
+    if not NOTES:
+        return ""
+    uniq = list(dict.fromkeys(NOTES))
+    NOTES.clear()
+    text = "; ".join(uniq[:3])
+    if len(uniq) > 3:
+        text += f"; …ещё {len(uniq) - 3}"
+    return text if text.startswith(("✔", "■")) else "⚠ " + text
+
+
+def pattern(name=None):
+    base = shlex.quote(MOUNT) + "/*/"
+    return base + shlex.quote(name) if name else base
+
+
+def sftp_url(remote):
+    """sftp://хост/путь. FFmpeg/libssh НЕ декодирует %XX — путь отдаём как есть."""
+    return f"sftp://{SSH_HOST}{remote}"
+
+
+def sftp_safe(remote):
+    """av_url_split обрывает путь на '?' и '#' — такие файлы только через cat."""
+    return "#" not in remote and "?" not in remote
+
+
+def full_path(path, disk):
+    return f"{MOUNT}/{disk}/" + "/".join(path)
+
+# ---------- вывод на экран ----------
+
+def clean(s):
+    """Строка, пригодная для curses: без суррогатов и управляющих символов."""
+    s = s.encode("utf-8", "replace").decode("utf-8")
+    return "".join(c if c.isprintable() else "·" for c in s)
+
+
+def add_line(win, y, text, attr=0, x=0):
+    h, w = win.getmaxyx()
+    if not 0 <= y < h or w < 2 or not 0 <= x < w - 1:
+        return
+    try:
+        win.addstr(y, x, clean(text)[: w - 1 - x], attr)
+    except (curses.error, UnicodeEncodeError):
+        pass
+
+
+def init_colors(stdscr):
+    """Мягкая подсветка: фон всегда родной для терминала, без A_REVERSE."""
+    global ATTR_SEL, ATTR_VIS, ATTR_DIR
+    if NO_COLOR or not curses.has_colors():
+        return
+    try:
+        curses.start_color()
+        curses.use_default_colors()               # -1 = цвета терминала по умолчанию
+        curses.init_pair(1, curses.COLOR_CYAN, -1)
+        curses.init_pair(2, curses.COLOR_YELLOW, -1)
+        stdscr.bkgd(" ", curses.color_pair(0))
+    except curses.error:
+        return
+    bold = curses.A_BOLD if BOLD else 0
+    ATTR_SEL = curses.color_pair(1) | bold
+    ATTR_VIS = curses.color_pair(2) | bold
+    ATTR_DIR = bold
+
+# ---------- кэш и временные файлы ----------
+
+def cache_dir():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    d = os.path.join(base, "diskmap")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    st = os.lstat(d)                      # именно lstat: симлинк не разыменовываем
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise RuntimeError(f"каталог кэша небезопасен: {d}")
+    if st.st_mode & 0o077:
+        os.chmod(d, 0o700)
+    return d
+
+
+def temp_log(prefix):
+    """(файл для stdout/stderr, путь). При сбое кэша — (DEVNULL, None)."""
+    try:
+        fd, path = tempfile.mkstemp(dir=cache_dir(), prefix=prefix)
+        return os.fdopen(fd, "wb"), path
+    except (OSError, RuntimeError):
+        return subprocess.DEVNULL, None
+
+
+def cache_name(remote, name):
+    digest = hashlib.sha1(remote.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    stem, ext_ = os.path.splitext(name)
+    stem = re.sub(r"[^\w.-]+", "_", stem)[:60]
+    ext_ = re.sub(r"[^\w.]+", "", ext_)[:10]
+    return f"{digest}-{stem}{ext_}"
+
+
+def prune_cache(d, limit=CACHE_LIMIT, age=CACHE_AGE):
+    now, entries, total = time.time(), [], 0
+    try:
+        with os.scandir(d) as it:
+            for e in it:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if e.name.startswith(TEMP_PREFIXES):   # логи, плейлисты, недокачки
+                    if now - st.st_mtime > 86400:
+                        _unlink(e.path)
+                    continue
+                entries.append((st.st_mtime, st.st_size, e.path))
+    except OSError:
+        return
+    for mtime, size, p in sorted(entries, reverse=True):
+        total += size
+        if now - mtime > age or total > limit:
+            _unlink(p)
+
+
+def fetch_to_cache(remote, dst, timeout):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), prefix=".part-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            p = subprocess.run(
+                ["ssh", *SSH_OPTS, SSH_HOST, f"cat -- {shlex.quote(remote)}"],
+                stdout=f, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=timeout,
+            )
+            if p.returncode:
+                msg = p.stderr.decode(errors="surrogateescape").strip()
+                raise RuntimeError(msg or f"cat вернул код {p.returncode}")
+        os.replace(tmp, dst)              # атомарно; готовый файл всегда целый
+    except BaseException:
+        _unlink(tmp)
+        raise
+
+# ---------- процессы ----------
+
+def reap(procs):
+    threading.Thread(target=lambda: [p.wait() for p in procs], daemon=True).start()
+
+
+def playing_now():
+    return any(p.poll() is None for p in PLAYING)
+
+
+def _signal(p, sig):
+    """Сигнал всей группе: очередь — это sh + ssh + mpv, а не один процесс."""
+    try:
+        pgid = os.getpgid(p.pid)
+    except OSError:
+        pgid = None
+    try:
+        if pgid is not None and pgid != os.getpgrp():
+            os.killpg(pgid, sig)
+        else:
+            p.send_signal(sig)
+    except OSError:
+        pass
+
+
+def _kill_wait(procs):
+    deadline = time.monotonic() + 3
+    for p in procs:
+        try:
+            p.wait(timeout=max(0.05, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            _signal(p, signal.SIGKILL)
+            try:
+                p.wait()
+            except OSError:
+                pass
+
+
+def stop_playback():
+    procs = list(PLAYING)
+    PLAYING.clear()
+    alive = [p for p in procs if p.poll() is None]
+    for p in alive:
+        _signal(p, signal.SIGTERM)
+    if alive:
+        threading.Thread(target=_kill_wait, args=(alive,), daemon=True).start()
+    return len(alive)
+
+
+def _error_line(path, limit=8000, head=False):
+    """Осмысленная строка из лога: сперва ищем похожую на ошибку.
+    head=True — первые две строки (у unzip/7z причина обычно в начале, итог в конце)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - limit))
+            data = f.read()
+    except OSError:
+        return ""
+    lines = [s.strip() for s in data.decode(errors="surrogateescape").splitlines() if s.strip()]
+    if not lines:
+        return ""
+    if head:
+        return clean(" ".join(lines[:2]))[:200]
+    marks = ("error", "failed", "refus", "unsafe", "no such", "cannot", "can't", "unable",
+             "ошибк", "не удал")
+    bad = [s for s in lines if any(m in s.lower() for m in marks)]
+    rest = [s for s in lines if not s.startswith("Exiting")]
+    return clean((bad or rest or lines)[-1])[:200]
+
+
+def spawn_player(argv, label, cleanup=()):
+    """mpv отдельной сессией; лог в файл, при ненулевом коде — причина в NOTES.
+    Возвращает '' или текст ошибки запуска."""
+    err, log = temp_log("log-")
+    p, fail = start(argv, stdout=err, stderr=err)
+    if err is not subprocess.DEVNULL:
+        err.close()
+    if fail:
+        for f in (*cleanup, *([log] if log else [])):
+            _unlink(f)
+        return fail
+    PLAYING.append(p)
+
+    def watch():
+        rc = p.wait()
+        if rc > 0:                        # <0 — наш SIGTERM/SIGKILL, не ошибка
+            hint = _error_line(log) if log else ""
+            note = f"{label}: mpv код {rc}" + (f" — {hint}" if hint else "")
+            if log and KEEP_LOG:
+                note += f" [лог: {log}]"
+            NOTES.append(note)
+        for f in (*cleanup, *([log] if log and not KEEP_LOG else [])):
+            _unlink(f)
+
+    threading.Thread(target=watch, daemon=True).start()
+    return ""
+
+
+def write_playlist(entries):
+    """entries: [(url|путь, заголовок)] → временный .m3u; mpv берёт имена из #EXTINF."""
+    fd, path = tempfile.mkstemp(dir=cache_dir(), prefix="playlist-", suffix=".m3u")
+    with os.fdopen(fd, "wb") as f:
+        f.write(b"#EXTM3U\n")
+        for target, title in entries:
+            # surrogateescape сохраняет исходные байты имён не в UTF-8
+            f.write(f"#EXTINF:0,{clean(title)}\n{target}\n".encode("utf-8", "surrogateescape"))
+    return path
+
+
+def play(items):
+    """items: [(remote, name, disk)]. Один файл — прямой mpv, несколько — плейлист.
+    Режим cat (или имя с '#'/'?') — очередь из ssh cat | mpv."""
+    stopped = stop_playback()
+    tail = " [предыдущий остановлен]" if stopped else ""
+    n = len(items)
+    cat = bool(SSH_HOST) and (STREAM == "cat" or any(not sftp_safe(r) for r, _, _ in items))
+    flags = [*MPV_FLAGS, *MPV_EXTRA]
+
+    if cat:
+        opts = " ".join(shlex.quote(o) for o in SSH_OPTS)
+        host, fl = shlex.quote(SSH_HOST), " ".join(shlex.quote(o) for o in flags)
+        lines = []
+        for remote, name, _ in items:
+            # двойное экранирование: для удалённого shell и для локального sh
+            rcmd = shlex.quote("cat -- " + shlex.quote(remote))
+            title = shlex.quote(f"--force-media-title={name}")
+            lines.append(f"ssh {opts} {host} {rcmd} | mpv {fl} {title} -")
+        p, err = start(["sh", "-c", "\n".join(lines)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if err:
+            return err
+        PLAYING.append(p)
+        reap([p])
+    else:
+        entries = [(sftp_url(r) if SSH_HOST else os.path.abspath(r), name)
+                   for r, name, _ in items]
+        argv, cleanup, label = ["mpv", *flags], (), f"плейлист ({n})"
+        if n == 1:
+            label = entries[0][1]
+            argv += [f"--force-media-title={label}", entries[0][0]]
+        else:
+            argv += [t for t, _ in entries]
+            # .m3u построчный: переводы строк и краевые пробелы в путях его ломают
+            if PLAYLIST_MODE == "m3u" and all(
+                    "\n" not in t and "\r" not in t and t == t.strip() for t, _ in entries):
+                try:
+                    plist = write_playlist(entries)
+                except (OSError, RuntimeError):
+                    pass                      # нет кэша — играем прямо из аргументов
+                else:
+                    # без этого флага mpv считает sftp:// "unsafe" и не открывает записи
+                    argv = ["mpv", *flags, "--load-unsafe-playlists", f"--playlist={plist}"]
+                    cleanup = (plist,)
+        err = spawn_player(argv, label, cleanup)
+        if err:
+            return err
+
+    if n == 1:
+        note = " (cat: имя с #/?)" if cat and STREAM == "sftp" else ""
+        return f"▶ {items[0][1]} [{items[0][2]}]{note}{tail}"
+    return f"▶ {n} файлов ({'очередь' if cat else 'плейлист'}){tail}"
+
+# ---------- изображения ----------
+
+def launch_viewer(targets, message):
+    """mpv: картинки листаются клавишами < и >."""
+    p, err = start(["mpv", "--image-display-duration=inf",
+                    "--video-unscaled=downscale-big", "--", *targets],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if err:
+        return err
+    reap([p])
+    return message
+
+
+def view_many(stdscr, items):
+    """Открывает изображения в одном mpv: напрямую через SFTP или локально.
+    Для удалённых путей с #/? использует кэш как запасной вариант.
+    """
+    if not items:
+        return "нечего открывать"
+
+    n = len(items)
+    label = f"{items[0][1]} [{items[0][2]}]" if n == 1 else f"{n} изображений"
+
+    if not SSH_HOST:
+        targets = [remote for remote, _, _ in items]
+        return launch_viewer(targets, f"🖼 {label}")
+
+    # Безопасные пути сразу передаём mpv через SFTP.
+    targets = [None] * n
+    pending = []
+
+    for i, (remote, name, _) in enumerate(items):
+        if sftp_safe(remote):
+            targets[i] = sftp_url(remote)
+        else:
+            pending.append((i, remote, name))
+
+    # Все изображения доступны напрямую — ничего не скачиваем.
+    if not pending:
+        return launch_viewer(targets, f"🖼 {label}")
+
+    # Кэш нужен только для имён с # или ?.
+    try:
+        d = cache_dir()
+    except (OSError, RuntimeError) as e:
+        return f"кэш недоступен: {e}"
+
+    jobs = [
+        (i, remote, os.path.join(d, cache_name(remote, name)), name)
+        for i, remote, name in pending
+    ]
+
+    cancel = threading.Event()
+    state = {"i": 0, "name": "", "errors": []}
+
+    def worker():
+        for j, (i, remote, dst, name) in enumerate(jobs, 1):
+            if cancel.is_set():
+                return
+
+            state["i"], state["name"] = j, name
+
+            try:
+                if not (os.path.isfile(dst) and os.path.getsize(dst)):
+                    fetch_to_cache(remote, dst, FETCH_TIMEOUT)
+                targets[i] = dst
+            except Exception as e:       # noqa: BLE001
+                state["errors"].append(str(e))
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+
+    frames, k = "|/-\\", 0
+    stdscr.timeout(120)
+
+    try:
+        while th.is_alive():
+            stdscr.erase()
+            add_line(
+                stdscr, 0,
+                f"Загружаю {state['i']}/{len(jobs)}: "
+                f"{state['name']} {frames[k % 4]}  Esc/q — отмена"
+            )
+            stdscr.refresh()
+            k += 1
+
+            if stdscr.getch() in (27, ord("q")):
+                cancel.set()
+                available = sum(t is not None for t in targets)
+                return f"показ отменён ({available} из {n} доступно)"
+    finally:
+        stdscr.timeout(-1)
+
+    available = [t for t in targets if t is not None]
+    errors = state["errors"]
+
+    if not available:
+        return (
+            f"{items[0][1]}: {errors[0]}"
+            if n == 1 and errors
+            else "изображения не загружены"
+        )
+
+    msg = f"🖼 {label}" if n == 1 else f"🖼 {len(available)} из {n}"
+
+    if errors:
+        msg += f" (ошибок загрузки: {len(errors)})"
+
+    return launch_viewer(available, msg)
+
+# ---------- превью картинок (ueberzugpp) ----------
+
+class Preview:
+    """Превью картинок через ueberzugpp справа от дерева."""
+
+    def __init__(self):
+        self.on, self.proc = False, None
+        self.want = self.shown = None          # (remote, name)
+        self.since = 0.0
+        self.loading, self.failed = set(), set()
+
+    def toggle(self):
+        if not self.on and not shutil.which("ueberzugpp"):
+            return "нет программы: ueberzugpp"
+        self.on = not self.on
+        if not self.on:
+            self.hide()
+            self.want = None
+        return "превью: " + ("вкл" if self.on else "выкл")
+
+    def _send(self, **cmd):
+        if not self.proc or self.proc.poll() is not None:
+            argv = ["ueberzugpp", "layer", "--silent"]
+            if PREVIEW_OUT:
+                argv += ["-o", PREVIEW_OUT]
+            try:   # без new_session: ему нужен tty терминала
+                self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE,
+                                             stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL)
+            except OSError:
+                self.proc = None
+                return False
+        try:
+            self.proc.stdin.write((json.dumps(cmd) + "\n").encode())
+            self.proc.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            self.proc = None
+            return False
+
+    def hide(self):
+        if self.shown:
+            self._send(action="remove", identifier="pv")
+        self.shown = None
+
+    def reset(self):
+        """Убрать картинку и забыть цель (при выходе из браузера)."""
+        self.hide()
+        self.want = None
+
+    def request(self, item):
+        if item != self.want:
+            self.want, self.since = item, time.monotonic()
+            if item is None:
+                self.hide()
+
+    def pending(self):
+        return bool(self.on and self.want and self.want != self.shown
+                    and self.want[0] not in self.failed)
+
+    def _fetch(self, remote, dst):
+        try:
+            fetch_to_cache(remote, dst, FETCH_TIMEOUT)
+        except Exception as e:                  # noqa: BLE001
+            self.failed.add(remote)
+            NOTES.append(f"превью: {e}")
+        finally:
+            self.loading.discard(remote)
+
+    @staticmethod
+    def _duration(src):
+        """Длительность в секундах через ffprobe, 0.0 — если узнать не удалось."""
+        try:
+            p = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=noprint_wrappers=1:nokey=1", src],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, timeout=PREVIEW_VIDEO_TIMEOUT)
+            return float(p.stdout.decode(errors="replace").strip().splitlines()[0])
+        except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+            return 0.0
+
+    @staticmethod
+    def _seeks(remote, duration_of):
+        """Список позиций для кадра. duration_of() → длительность (0.0 — неизвестна).
+        Для картинок перемотки нет (None): -ss на одиночном фото может дать пустой результат."""
+        if ext(remote) not in VIDEO_EXT:
+            return [None]
+        seeks = []
+        if PREVIEW_SEEK.endswith("%"):          # процент длительности (50% = середина)
+            try:
+                frac = min(max(float(PREVIEW_SEEK[:-1]) / 100, 0.0), 0.95)
+            except ValueError:
+                frac = 0.5
+            dur = duration_of()
+            seeks.append(f"{dur * frac:.2f}" if dur else "10")
+        else:
+            seeks.append(PREVIEW_SEEK)
+        seeks.append("0")                       # запасной вариант — самое начало
+        return list(dict.fromkeys(seeks))
+
+    def _thumb_on_server(self, remote, dst):
+        """Имена с #/?: ffmpeg запускается на сервере по обычному локальному пути
+        (там эти символы не страшны), а по ssh приезжает только готовый jpg."""
+        q = shlex.quote
+
+        def server_duration():
+            try:
+                out = run("ffprobe -v error -show_entries format=duration "
+                          "-of default=noprint_wrappers=1:nokey=1 "
+                          f"{q(remote)} 2>/dev/null | head -n 1",
+                          timeout=PREVIEW_VIDEO_TIMEOUT)
+                return float(out.strip())
+            except (RuntimeError, ValueError):
+                return 0.0
+
+        vf = "scale='min(960,iw)':-2"
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), prefix=".part-", suffix=".jpg")
+        os.close(fd)
+        err = ""
+        try:
+            for seek in self._seeks(remote, server_duration):
+                ss = f"-ss {q(seek)} " if seek else ""
+                cmd = (f"ffmpeg -v error -nostdin {ss}-i {q(remote)} "
+                       f"-frames:v 1 -vf {q(vf)} -pix_fmt yuvj420p "
+                       "-f image2pipe -c:v mjpeg -")
+                with open(tmp, "wb") as f:      # "wb" каждый раз обнуляет файл
+                    p = subprocess.run(["ssh", *SSH_OPTS, SSH_HOST, cmd],
+                                       stdout=f, stderr=subprocess.PIPE,
+                                       stdin=subprocess.DEVNULL,
+                                       timeout=PREVIEW_VIDEO_TIMEOUT)
+                if p.returncode == 0 and os.path.getsize(tmp):
+                    os.replace(tmp, dst)
+                    tmp = None
+                    return
+                lines = p.stderr.decode(errors="replace").strip().splitlines()
+                err = (lines[-1] if lines else
+                       f"seek {seek or '-'}: код {p.returncode}, кадр {os.path.getsize(tmp)} байт")
+            raise RuntimeError(err or "ffmpeg на сервере не дал кадр")
+        finally:
+            if tmp:
+                _unlink(tmp)
+
+    def _thumb(self, remote, dst):
+        """Один кадр из видео или изображение через ffmpeg (по sftp или локально) → jpg в кэше.
+        Имена с #/? на удалённом хосте обрабатываются ffmpeg-ом на самом сервере."""
+        tmp = None
+        try:
+            if SSH_HOST:                        # все удалённые файлы — ffmpeg на сервере
+                self._thumb_on_server(remote, dst)
+                return
+            src = remote
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), prefix=".part-",
+                                       suffix=".jpg")
+            os.close(fd)
+            err = ""
+            for seek in self._seeks(remote, lambda: self._duration(src)):
+                p = subprocess.run(
+                    ["ffmpeg", "-v", "error", "-nostdin",
+                     *(["-ss", seek] if seek else []), "-i", src,
+                     "-frames:v", "1", "-update", "1",
+                     "-vf", "scale='min(960,iw)':-2", "-y", tmp],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    stdin=subprocess.DEVNULL, timeout=PREVIEW_VIDEO_TIMEOUT)
+                if p.returncode == 0 and os.path.getsize(tmp):
+                    os.replace(tmp, dst)
+                    tmp = None
+                    return
+                lines = p.stderr.decode(errors="replace").strip().splitlines()
+                err = lines[-1] if lines else err
+            raise RuntimeError(err or "ffmpeg не дал кадр")
+        except FileNotFoundError:
+            self.failed.add(remote)
+            NOTES.append("превью: нет программы ffmpeg")
+        except subprocess.TimeoutExpired:
+            self.failed.add(remote)
+            NOTES.append(f"превью: ffmpeg не успел за {PREVIEW_VIDEO_TIMEOUT:.0f} с")
+        except Exception as e:                  # noqa: BLE001
+            self.failed.add(remote)
+            NOTES.append(f"превью: {e}")
+        finally:
+            if tmp:
+                _unlink(tmp)
+            self.loading.discard(remote)
+
+    def tick(self, w, h):
+        if not self.pending() or time.monotonic() - self.since < PREVIEW_DELAY:
+            return
+        remote, name = self.want
+        if SSH_HOST:                  # нужен файл в кэше (кадр из видео или конвертированная картинка)
+            try:
+                d = cache_dir()
+            except (OSError, RuntimeError):
+                return
+            local = os.path.join(d, THUMB_TAG + cache_name(remote, name) + ".jpg")
+            if not (os.path.isfile(local) and os.path.getsize(local)):
+                if remote not in self.loading:
+                    self.loading.add(remote)
+                    threading.Thread(target=self._thumb, args=(remote, local),
+                                     daemon=True).start()
+                return
+        else:
+            local = remote
+        x = int(w * PREVIEW_FRAC) + 1
+        if self._send(action="add", identifier="pv", x=x, y=0,
+                      max_width=max(w - x - 1, 1), max_height=max(h - 2, 1), path=local):
+            self.shown = self.want
+
+    def close(self):
+        self.hide()
+        if self.proc:
+            try:
+                self.proc.stdin.close()
+                self.proc.terminate()
+            except OSError:
+                pass
+
+
+PV = Preview()
+
+# ---------- распаковка ----------
+
+# ключевое слово из вывода `file -z` → флаг tar для распаковки
+TAR_FLAGS = {"gzip": "-z", "xz": "-J", "bzip2": "-j", "zstd": "--zstd"}
+# zip/rar/7z читать потоком ненадёжно (нужен произвольный доступ к файлу)
+FILE_KINDS = ("zip", "rar", "7z")
+
+
+def extracting_now():
+    return any(j["state"] == "run" for j in JOBS)
+
+
+def cancel_jobs():
+    """Прерывает все фоновые задачи (распаковку, передачу и удаление)."""
+    n = 0
+    for j in JOBS:
+        if j["state"] == "run":
+            j["cancel"] = True
+            n += 1
+            if j.get("src"):
+                try:
+                    j["src"].kill()          # разблокирует чтение, если ssh завис
+                except OSError:
+                    pass
+            if j.get("proc"):
+                _signal(j["proc"], signal.SIGTERM)   # unzip/unrar/7z на второй стадии
+    return n
+
+
+def fmt_time(sec):
+    sec = int(max(sec, 0))
+    h, rest = divmod(sec, 3600)
+    m, s = divmod(rest, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def archive_kind(remote):
+    """Определяет ZIP/RAR/7z напрямую, сжатый tar — через распознавание содержимого.
+
+    `file -z` разжимает файл перед определением типа. Для ZIP это может скрыть сигнатуру
+    архива и вернуть тип вложенного текста (например, ASCII text), поэтому сначала
+    обязательно проверяем обычный вывод `file -b`.
+    """
+    q = shlex.quote(remote)
+    plain = run(f"file -b -- {q} 2>/dev/null").lower()
+
+    if "7-zip archive" in plain:
+        return "7z"
+    if "rar archive" in plain:
+        return "rar"
+    if "zip archive" in plain or "java archive" in plain:
+        return "zip"
+    if "tar archive" in plain:
+        return "tar"
+
+    # Для gzip/xz/bzip2/zstd-обёрток file -b видит только компрессор.
+    if any(marker in plain for marker in
+           ("gzip compressed", "xz compressed", "bzip2 compressed", "zstandard compressed",
+            "zstd compressed")):
+        deep = run(f"file -bz -- {q} 2>/dev/null").lower()
+        if "tar archive" in deep:
+            # Компрессор надёжнее брать из plain: file -bz на части версий
+            # отдаёт только "POSIX tar archive" без метки компрессора.
+            for kind, marker in (("gzip", "gzip compressed"),
+                                 ("xz", "xz compressed"),
+                                 ("bzip2", "bzip2 compressed"),
+                                 ("zstd", "zstandard compressed"),
+                                 ("zstd", "zstd compressed")):
+                if marker in plain:
+                    return kind
+            return "tar"
+    return None
+
+
+def extract_status(width):
+    """Строка статуса активной фоновой задачи для футера или пустая строка."""
+    active = [j for j in JOBS if j["state"] == "run"]
+    if not active:
+        return ""
+    j = active[0]
+    done, total = j["done"], j["total"]
+    elapsed = max(time.monotonic() - j["t0"], 0.001)
+    speed = done / elapsed
+    more = f" +{len(active) - 1}" if len(active) > 1 else ""
+    phase = j.get("phase")
+    icon = {"get": "⬇", "unpack": "📦", "move": "🚚", "delete": "🗑"}.get(phase, "⏳")
+    if phase == "unpack":                    # распаковщик прогресса не отдаёт
+        frac = None
+        right = f" распаковка… {fmt_time(elapsed)}{more}"
+    elif phase == "delete":
+        frac = min(done / total, 1.0) if total else None
+        right = f" удаление {done}/{total} объектов{more}"
+    elif total:
+        frac = min(done / total, 1.0)
+        eta = fmt_time((total - done) / speed) if speed > 0 and done else "--:--"
+        right = (f" {frac * 100:3.0f}%  {human(done)}/{human(total)}  "
+                 f"{human(speed)}/s  ETA {eta}{more}")
+    else:
+        frac = None
+        right = f" {human(done)}  {human(speed)}/s{more}"
+    room = width - 1
+    label = f"{icon} {clean(j.get('cur') or j['name'])[:24]} "
+    if room - len(label) - len(right) - 2 < 10:
+        label = f"{icon} "
+    if room - len(label) - len(right) - 2 < 10:
+        if frac is not None:
+            right = f" {frac * 100:3.0f}%"
+        else:
+            right = f" {fmt_time(elapsed)}" if phase == "unpack" else f" {human(done)}"
+    barw = max(room - len(label) - len(right) - 2, 3)
+    if frac is not None:
+        fill = int(barw * frac)
+        bar = "█" * fill + "░" * (barw - fill)
+    else:                                    # размер неизвестен — бегущий блок
+        cells = ["░"] * barw
+        start_ = int(elapsed * 6) % barw
+        for i in range(min(4, barw)):
+            cells[(start_ + i) % barw] = "█"
+        bar = "".join(cells)
+    return f"{label}[{bar}]{right}"
+
+
+def safe_extract_zip(archive, dest, cancelled=lambda: False):
+    """Распаковывает ZIP без следования по симлинкам и без перезаписи.
+
+    Пути из архива проверяются до записи. Каждый каталог открывается через dir_fd
+    с O_NOFOLLOW, а файлы создаются эксклюзивно (O_EXCL), поэтому уже существующие
+    файлы и символьные ссылки не могут перенаправить запись за пределы dest.
+    Символьные ссылки и специальные типы файлов из ZIP намеренно пропускаются.
+    Возвращает (извлечено, пропущено, ошибки, отменено).
+    """
+    root = os.path.realpath(dest)
+    os.makedirs(root, exist_ok=True)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    file_flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                  | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    root_fd = os.open(root, dir_flags)
+    extracted = skipped = 0
+    errors = []
+
+    def open_dirs(parts):
+        """Открывает/создаёт цепочку каталогов относительно уже открытого dir fd."""
+        fd = os.dup(root_fd)
+        try:
+            for part in parts:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child_fd = os.open(part, dir_flags, dir_fd=fd)
+                os.close(fd)
+                fd = child_fd
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    try:
+        with zipfile.ZipFile(archive) as zf:
+            for info in zf.infolist():
+                if cancelled():
+                    return extracted, skipped, errors, True
+
+                raw = info.filename
+                # ZIP использует '/' независимо от ОС. Обратный слеш, абсолютные
+                # пути, drive-letter и '..' отвергаем, не пытаясь нормализовать.
+                if (not raw or raw.startswith(("/", "\\")) or "\\" in raw
+                        or "\x00" in raw):
+                    skipped += 1
+                    continue
+                is_dir = info.is_dir()
+                trimmed = raw[:-1] if is_dir and raw.endswith("/") else raw
+                parts = trimmed.split("/")
+                if (not trimmed or any(part in ("", ".", "..") for part in parts)
+                        or re.match(r"^[A-Za-z]:", parts[0])):
+                    skipped += 1
+                    continue
+
+                mode = (info.external_attr >> 16) & 0xFFFF
+                kind = stat.S_IFMT(mode)
+                if kind == stat.S_IFLNK or kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+                    skipped += 1
+                    continue
+                if kind == stat.S_IFDIR:
+                    is_dir = True
+
+                try:
+                    if is_dir:
+                        fd = open_dirs(parts)
+                        os.close(fd)
+                        continue
+
+                    parent_fd = open_dirs(parts[:-1])
+                    out_fd = None
+                    try:
+                        try:
+                            out_fd = os.open(parts[-1], file_flags, 0o600, dir_fd=parent_fd)
+                        except FileExistsError:
+                            skipped += 1
+                            continue
+                        target = os.fdopen(out_fd, "wb")
+                        out_fd = None                    # fd теперь принадлежит target
+                        with target:
+                            with zf.open(info, "r") as source:
+                                while True:
+                                    if cancelled():
+                                        raise InterruptedError("распаковка отменена")
+                                    chunk = source.read(1024 * 1024)
+                                    if not chunk:
+                                        break
+                                    target.write(chunk)
+                        extracted += 1
+                    except InterruptedError:
+                        if out_fd is not None:
+                            os.close(out_fd)
+                        try:
+                            os.unlink(parts[-1], dir_fd=parent_fd)
+                        except OSError:
+                            pass
+                        raise
+                    except Exception as e:  # повреждённый/зашифрованный элемент
+                        if out_fd is not None:
+                            os.close(out_fd)
+                        try:
+                            os.unlink(parts[-1], dir_fd=parent_fd)
+                        except OSError:
+                            pass
+                        errors.append(f"{raw}: {e}")
+                    finally:
+                        os.close(parent_fd)
+                except InterruptedError:
+                    return extracted, skipped, errors, True
+                except OSError as e:
+                    # Например, в уже существующем пути находится симлинк/файл.
+                    # Элемент пропускается; по такому пути запись не выполняется.
+                    skipped += 1
+                    errors.append(f"{raw}: {e}")
+    finally:
+        os.close(root_fd)
+
+    return extracted, skipped, errors, False
+
+
+def pick_extractor(kind):
+    """(функция(архив, папка) → argv, допустимые коды возврата) первого найденного
+    распаковщика. Если ни одного нет — (None, подсказка)."""
+    sz = next((t for t in ("7zz", "7z", "7za", "7zr") if shutil.which(t)), None)
+    bsd = "bsdtar" if shutil.which("bsdtar") else None
+    cands = []
+    if kind == "zip" and shutil.which("unzip"):
+        # -n: никогда не перезаписывать существующие файлы.
+        cands.append((lambda a, d: ["unzip", "-n", "-q", a, "-d", d], (0, 1)))   # 1 = предупреждения/пропуски
+    if kind == "rar":
+        if shutil.which("unrar"):
+            # -o-: пропускать уже существующие файлы, -y: не задавать вопросы.
+            cands.append((lambda a, d: ["unrar", "x", "-y", "-idq", "-o-", a, d + "/"], (0,)))
+        if shutil.which("unar"):
+            # -s / --force-skip: безопасно пропустить совпадающие имена.
+            cands.append((lambda a, d: ["unar", "-q", "-s", "-o", d, a], (0,)))
+    if sz:
+        # -aos: пропускать существующие файлы.
+        cands.append((lambda a, d: [sz, "x", "-y", "-aos", f"-o{d}", a], (0,)))
+    if bsd:
+        # -k: сохранять существующие файлы.
+        cands.append((lambda a, d: [bsd, "-k", "-xf", a, "-C", d], (0,)))
+    if cands:
+        return cands[0]
+    need = {"zip": "unzip, 7z или bsdtar", "rar": "unrar, unar или 7z", "7z": "7z или bsdtar"}
+    return None, f"для {kind} нужна программа: {need[kind]}"
+
+
+def extract_via_file(remote, name, kind, dest, total):
+    """zip/rar/7z: по SSH сначала докачиваем архив во временный файл в dest (там точно
+    есть место), затем распаковываем и удаляем его. Две стадии в статус-баре:
+    ⬇ скачивание (с процентами) и 📦 распаковка (бегущий блок)."""
+    if kind == "zip":
+        build, ok_rcs = None, (0,)
+    else:
+        build, ok_rcs = pick_extractor(kind)
+        if not build:
+            return ok_rcs                    # здесь — подсказка, чего не хватает
+    src = out = part = None
+    fd = None
+    try:
+        if SSH_HOST:
+            pfd, part = tempfile.mkstemp(dir=dest, prefix=".diskmap-", suffix=f".{kind}")
+            out = os.fdopen(pfd, "wb")
+            src = subprocess.Popen(
+                ["ssh", *SSH_OPTS, SSH_HOST, f"cat -- {shlex.quote(remote)}"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            fd = src.stdout.fileno()
+    except OSError as e:
+        if out:
+            out.close()
+        if part:
+            _unlink(part)
+        return f"{name}: {e}"
+
+    job = {"name": name, "done": 0, "total": total, "t0": time.monotonic(),
+           "state": "run", "cancel": False, "src": src, "proc": None,
+           "phase": "get" if SSH_HOST else "unpack"}
+    JOBS[:] = [j for j in JOBS if j["state"] == "run"]
+    JOBS.append(job)
+
+    def finish(note):
+        if part:
+            _unlink(part)
+        NOTES.append(note)                   # сначала сообщение, потом снимаем статус
+        job["state"] = "done"
+
+    def worker():
+        archive = part or remote
+        if SSH_HOST:
+            fail = ""
+            try:
+                while not job["cancel"]:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    job["done"] += len(chunk)
+            except OSError as e:             # например, на диске кончилось место
+                fail = str(e)
+            try:
+                out.close()
+            except OSError as e:
+                fail = fail or str(e)
+            if job["cancel"] or fail:
+                src.kill()
+            src_rc = src.wait()
+            if job["cancel"]:
+                return finish(f"■ {name}: скачивание отменено")
+            if fail:
+                return finish(f"{name}: {fail}")
+            if src_rc:
+                return finish(f"{name}: ssh/cat завершился с кодом {src_rc}, архив скачан не целиком")
+            job["phase"], job["done"], job["total"] = "unpack", 0, 0
+            job["t0"] = time.monotonic()
+
+        if kind == "zip":
+            try:
+                count, skipped, errors, was_cancelled = safe_extract_zip(
+                    archive, dest, cancelled=lambda: job["cancel"])
+            except Exception as e:              # noqa: BLE001 — ошибка архива/файловой системы
+                return finish(f"{name}: ошибка безопасной ZIP-распаковки — {e}")
+            if was_cancelled or job["cancel"]:
+                finish(f"■ {name}: распаковка отменена (извлечённые файлы оставлены)")
+            elif errors:
+                hint = "; ".join(clean(e) for e in errors[:2])
+                more = f"; …ещё {len(errors) - 2}" if len(errors) > 2 else ""
+                finish(f"✔ {name}: извлечено {count}, пропущено {skipped}; ошибки: {hint}{more}")
+            elif skipped:
+                finish(f"✔ {name}: извлечено {count}, пропущено {skipped} (ссылки/существующие пути)")
+            else:
+                finish(f"✔ {name} распакован в {dest}")
+            return
+
+        errf, errpath = temp_log("log-")
+        try:
+            proc = subprocess.Popen(build(archive, dest), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=errf,
+                                    start_new_session=True)
+        except OSError as e:
+            if errpath:
+                _unlink(errpath)
+            return finish(f"{name}: не удалось запустить: {e}")
+        finally:
+            if errf is not subprocess.DEVNULL:
+                errf.close()
+        job["proc"] = proc
+        if job["cancel"]:                    # отмену нажали, пока процесс запускался
+            _signal(proc, signal.SIGTERM)
+        rc = proc.wait()
+        err = _error_line(errpath, head=True) if errpath else ""
+        if errpath:
+            _unlink(errpath)
+        if job["cancel"]:
+            finish(f"■ {name}: распаковка отменена (файлы в {dest} могут быть неполными)")
+        elif rc not in ok_rcs:
+            finish(f"{name}: ошибка распаковки — {err or f'код {rc}'}")
+        elif rc:
+            finish(f"✔ {name} распакован в {dest} (есть предупреждения)")
+        else:
+            finish(f"✔ {name} распакован в {dest}")
+
+    threading.Thread(target=worker, daemon=True).start()
+    if SSH_HOST:
+        return f"⬇ скачиваю {name} ({kind}) → {dest}"
+    return f"📦 распаковываю {name} ({kind}) → {dest}"
+
+
+def extract(remote, name, kind, dest, total=0):
+    """Распаковка в фоне. tar: источник → (python, считает байты) → tar -x в папку dest
+    на этой машине; zip/rar/7z — через extract_via_file. Прогресс — в JOBS, итог — в NOTES.
+    Возвращает текст для футера."""
+    dest = os.path.abspath(os.path.expanduser(dest or EXTRACT_DEFAULT))
+    try:
+        os.makedirs(dest, exist_ok=True)
+    except OSError as e:
+        return f"{dest}: {e}"
+    if kind in FILE_KINDS:
+        return extract_via_file(remote, name, kind, dest, total)
+    # --skip-old-files продолжает распаковку, но никогда не заменяет существующие файлы.
+    tar_argv = ["tar", "-x", "-f", "-", "-C", dest, "--no-same-owner", "--skip-old-files"]
+    if kind in TAR_FLAGS:
+        tar_argv.append(TAR_FLAGS[kind])
+
+    src = infile = None
+    try:
+        if SSH_HOST:
+            src = subprocess.Popen(
+                ["ssh", *SSH_OPTS, SSH_HOST, f"cat -- {shlex.quote(remote)}"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+            fd = src.stdout.fileno()
+        else:
+            infile = open(remote, "rb", buffering=0)
+            fd = infile.fileno()
+    except OSError as e:
+        return f"{name}: {e}"
+
+    errf, errpath = temp_log("log-")
+    try:
+        tar = subprocess.Popen(tar_argv, stdin=subprocess.PIPE,
+                               stdout=subprocess.DEVNULL, stderr=errf)
+    except OSError as e:
+        if src:
+            src.kill()
+            src.wait()
+        if infile:
+            infile.close()
+        if errpath:
+            _unlink(errpath)
+        if isinstance(e, FileNotFoundError):
+            return f"не найдена программа: {e.filename}"
+        return f"не удалось запустить: {e}"
+    finally:
+        if errf is not subprocess.DEVNULL:
+            errf.close()
+
+    job = {"name": name, "done": 0, "total": total, "t0": time.monotonic(),
+           "state": "run", "cancel": False, "src": src, "proc": tar}
+    JOBS[:] = [j for j in JOBS if j["state"] == "run"]    # старые завершённые не копим
+    JOBS.append(job)
+
+    def worker():
+        aborted = False
+        try:
+            while not job["cancel"]:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                tar.stdin.write(chunk)
+                job["done"] += len(chunk)
+        except OSError:                       # tar закрылся раньше времени
+            aborted = True
+        try:
+            tar.stdin.close()
+        except OSError:
+            aborted = True
+        if job["cancel"]:
+            tar.terminate()
+        if (job["cancel"] or aborted) and src:
+            src.kill()
+        rc = tar.wait()
+        src_rc = src.wait() if src else 0
+        if infile:
+            infile.close()
+        err = _error_line(errpath) if errpath else ""
+        if errpath:
+            _unlink(errpath)
+        if job["cancel"]:
+            note = f"■ {name}: распаковка отменена (файлы в {dest} могут быть неполными)"
+        elif rc:
+            note = f"{name}: ошибка распаковки — {err or f'код {rc}'}"
+        elif src_rc:
+            note = f"{name}: ssh/cat завершился с кодом {src_rc}, архив мог прийти не целиком"
+        else:
+            note = f"✔ {name} распакован в {dest}"
+        NOTES.append(note)                    # сначала сообщение, потом снимаем статус
+        job["state"] = "done"
+
+    threading.Thread(target=worker, daemon=True).start()
+    return f"⏳ распаковываю {name} ({kind}) → {dest}"
+
+# ---------- выделение и открытие ----------
+
+def files_under(node, path):
+    """Все файлы (листья) внутри узла дерева."""
+    for name, child in sort_items(node, path):
+        p = path + (name,)
+        if child is None:
+            yield p
+        else:
+            yield from files_under(child, p)
+
+
+def pick(rows, lo, hi, disks, dirs=False):
+    """[(path, disk)] из выделенных строк. По умолчанию — только файлы, папки
+    раскрываются рекурсивно; dirs=True — строки как есть (для копирования путей)."""
+    out, seen = [], set()
+    for p, _, _, child in rows[lo:hi + 1]:
+        cand = [p] if (child is None or dirs) else files_under(child, p)
+        for q in cand:
+            disk = first_disk(disks, q)
+            if disk and q not in seen:
+                seen.add(q)
+                out.append((q, disk))
+    return out
+
+
+def open_picked(stdscr, picked):
+    """picked: [(path, disk)] — раскладываем по типам и запускаем."""
+    media, images, texts, skipped = [], [], [], []
+    for path, disk in picked:
+        name, e = path[-1], ext(path[-1])
+        item = (full_path(path, disk), name, disk)
+        if e in MEDIA_EXT:
+            media.append(item)
+        elif e in IMAGE_EXT:
+            images.append(item)
+        elif e in TXT_EXT:
+            texts.append(item)
+        else:
+            skipped.append(name)
+    msgs = []
+    edited = False
+    if media:
+        msgs.append(play(media))
+    if images:
+        msgs.append(view_many(stdscr, images))
+    if texts:
+        # Успешное редактирование само запросит пересканирование через AUTO_RESCAN.
+        result = edit_text_files(stdscr, texts)
+        if result:
+            msgs.append(result)
+        else:
+            edited = True
+    if len(skipped) == 1 and not msgs:
+        msgs.append(f"{skipped[0]}: не похоже на поддерживаемый тип")
+    elif skipped:
+        msgs.append(f"пропущено: {len(skipped)}")
+    if msgs:
+        return "; ".join(msg for msg in msgs if msg)
+    return "" if edited else "нечего открывать"
+
+# ---------- буфер обмена ----------
+
+def clip_command():
+    """Команда буфера обмена: из DISKMAP_CLIP или первая установленная из известных."""
+    if CLIP_CMD:
+        try:
+            return shlex.split(CLIP_CMD) or None
+        except ValueError:                     # незакрытая кавычка в DISKMAP_CLIP
+            return None
+    x11 = [["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
+    wayland = [["wl-copy"]]
+    order = wayland + x11 if os.environ.get("WAYLAND_DISPLAY") else x11 + wayland
+    for argv in order:
+        if shutil.which(argv[0]):
+            return argv
+    return None
+
+
+def to_clipboard(text):
+    """Кладёт текст в буфер машины, где запущен diskmap. '' — успех, иначе причина."""
+    argv = clip_command()
+    if not argv:
+        return "нет программы буфера обмена: нужен xclip, xsel или wl-copy"
+    # stderr — в файл, не в pipe: xclip/wl-copy форкаются и держат дескриптор,
+    # из-за чего чтение pipe могло бы никогда не закончиться
+    err_file, err_path = temp_log("clip-")
+    try:
+        p = subprocess.run(argv, input=text.encode("utf-8", "surrogateescape"),
+                           stdout=subprocess.DEVNULL, stderr=err_file,
+                           timeout=CLIP_TIMEOUT, start_new_session=True)
+    except FileNotFoundError:
+        return f"не найдена программа: {argv[0]}"
+    except subprocess.TimeoutExpired:
+        return f"{argv[0]}: не ответил за {CLIP_TIMEOUT:.0f} с"
+    except OSError as e:
+        return f"буфер обмена: {e}"
+    finally:
+        if err_file is not subprocess.DEVNULL:
+            err_file.close()
+    msg = ""
+    if p.returncode:
+        hint = _error_line(err_path) if err_path else ""
+        msg = f"{argv[0]}: " + (hint or f"код {p.returncode}")
+    if err_path:
+        _unlink(err_path)
+    return msg
+
+
+def copy_paths(picked):
+    """picked: [(path, disk)] — пути в буфер обмена, по одному на строку."""
+    if not picked:
+        return "нечего копировать"
+    lines = [full_path(p, disk) for p, disk in picked]
+    err = to_clipboard("\n".join(lines))
+    if err:
+        return err
+    return f"📋 {lines[0]}" if len(lines) == 1 else f"📋 {len(lines)} путей в буфере обмена"
+
+# ---------- переименование ----------
+
+KEY_RENAME = ("R", "KEY_F(2)")
+TOP_MSG = "верхнюю папку переименовывать нельзя"
+
+
+def name_error(name, old):
+    """Почему такое имя не годится, или ''."""
+    if not name:
+        return "имя не может быть пустым"
+    if name == old:
+        return "имя не изменилось"
+    if "/" in name:
+        return "в имени не должно быть «/» — это переименование, а не перенос"
+    if name in (".", ".."):
+        return "недопустимое имя"
+    if any(not c.isprintable() for c in name):
+        return "в имени есть невидимые символы"
+    return ""
+
+
+# ---------- массовое переименование через редактор ----------
+
+KEY_BULK = ("B",)
+BULK_MAX = 120000        # предел длины одной команды: аргумент exec ограничен 128 КиБ
+BULK_EOF = "__diskmap_names__"
+
+
+def editor_argv():
+    """Локальный редактор: DISKMAP_EDITOR → VISUAL → EDITOR → vim."""
+    for var in ("DISKMAP_EDITOR", "VISUAL", "EDITOR"):
+        argv = env_split(var)                  # битые кавычки — пропускаем переменную
+        if argv:
+            return argv
+    return ["vim"]
+
+
+def remote_editor_argv():
+    """Редактор на SSH-хосте. По умолчанию nano; настройка: DISKMAP_REMOTE_EDITOR."""
+    raw = os.environ.get("DISKMAP_REMOTE_EDITOR", "").strip()
+    if not raw:
+        return ["nvim"], ""
+    try:
+        argv = shlex.split(raw)
+    except ValueError as e:
+        return None, f"DISKMAP_REMOTE_EDITOR: {e}"
+    if not argv:
+        return None, "DISKMAP_REMOTE_EDITOR: команда редактора пуста"
+    return argv, ""
+
+
+def run_in_terminal(stdscr, argv):
+    """Временно отдаёт терминал внешней программе и гарантированно восстанавливает curses.
+
+    Возвращает (код_выхода, ошибка_запуска). stdin/stdout/stderr наследуются от diskmap,
+    поэтому SSH с -tt и локальные полноэкранные редакторы получают настоящий TTY.
+    """
+    PV.hide()                                  # картинка не должна перекрывать редактор
+    curses.def_prog_mode()
+    curses.endwin()                            # отдаём терминал внешней программе
+    try:
+        try:
+            p = subprocess.run(argv)           # stdin/stdout — родной терминал
+            return p.returncode, ""
+        except FileNotFoundError:
+            return None, f"не найдена программа: {argv[0]}"
+        except OSError as e:
+            return None, f"не удалось запустить: {e}"
+    finally:
+        curses.reset_prog_mode()
+        curses.flushinp()
+        stdscr.keypad(True)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        stdscr.clear()
+        stdscr.refresh()
+
+
+def edit_text_files(stdscr, items):
+    """Открывает .txt непосредственно на сервере через SSH -tt, без локальной копии.
+
+    items: [(remote_path, name, disk)]. Для локального режима запускает редактор напрямую.
+    После выхода перечитывает дерево: редактор мог изменить размер и mtime файла.
+    """
+    if not items:
+        return "нечего редактировать"
+    paths = [remote for remote, _, _ in items]
+    if SSH_HOST:
+        editor, error = remote_editor_argv()
+        if error:
+            return error
+        # SSH передаёт remote command удалённой оболочке одной строкой. Каждый аргумент,
+        # включая имена с пробелами, кавычками, '$', ';', '#' и т.п., shell-экранируется.
+        remote_cmd = "exec " + shlex.join([*editor, *paths])
+        argv = ["ssh", "-tt", *SSH_OPTS, SSH_HOST, remote_cmd]
+        label = "удалённый редактор"
+    else:
+        editor = editor_argv()
+        argv = [*editor, *paths]
+        label = "редактор"
+
+    rc, error = run_in_terminal(stdscr, argv)
+    if error:
+        return error
+    if rc:
+        note = f"⚠ {label} завершился с кодом {rc}; перечитываю каталог"
+    else:
+        note = f"✔ {label} закрыт; перечитываю каталог"
+    AUTO_RESCAN.append(note)
+    return ""
+
+
+def edit_names(stdscr, names):
+    """Редактор со списком имён (по строке). → (строки, '') или (None, ошибка)."""
+    argv = editor_argv()
+    try:
+        fd, path = tempfile.mkstemp(dir=cache_dir(), prefix="rename-", suffix=".txt")
+    except (OSError, RuntimeError) as e:
+        return None, f"кэш недоступен: {e}"
+    with os.fdopen(fd, "wb") as f:
+        f.write(("\n".join(names) + "\n").encode("utf-8", "surrogateescape"))
+    rc, error = run_in_terminal(stdscr, [*argv, path])
+    if error:
+        _unlink(path)
+        return None, error
+    try:
+        with open(path, "rb") as f:
+            text = f.read().decode("utf-8", "surrogateescape")
+    except OSError as e:
+        return None, f"не удалось прочитать список: {e}"
+    finally:
+        _unlink(path)
+    if rc:
+        return None, f"{argv[0]}: код {rc} — переименование отменено"
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()                            # последний перевод строки — не пустая строка
+    return lines, ""
+
+
+def bulk_targets(tree, path, child, ok=None):
+    """Строки для B без выделения: содержимое папки под курсором или сам файл."""
+    if child is None:
+        return [path]
+    node = tree
+    for part in path:
+        node = node[part]
+    return [path + (name,) for name, _ in sort_items(node, path)
+            if ok is None or ok(path + (name,))]
+
+
+def bulk_from_lines(paths, lines):
+    """Строки из редактора → ([(путь, новое имя)] только изменённые, ошибка)."""
+    if len(lines) != len(paths):
+        return None, f"строк стало {len(lines)} вместо {len(paths)} — отмена"
+    items = []
+    for path, line in zip(paths, lines):
+        new = line.rstrip("\r")                # редактор мог сохранить с CRLF
+        if new != path[-1]:
+            items.append((path, new))
+    if not items:
+        return None, "изменений нет"
+    return items, ""
+
+
+def bulk_errors(items, tree):
+    """Проверки до отправки на диски: имена, дубли, занятые имена в дереве."""
+    errs, seen, moving = [], set(), {p for p, _ in items}
+    for path, new in items:
+        if not new.strip():
+            errs.append(f"{path[-1]}: пустое имя")
+            continue
+        err = name_error(new, path[-1])
+        if err:
+            errs.append(f"{path[-1]}: {err}")
+            continue
+        key = path[:-1] + (new,)
+        if key in seen:
+            errs.append(f"{new}: два раза в списке")
+        seen.add(key)
+        node = tree
+        for part in path[:-1]:
+            node = node[part]
+        if new in node and key not in moving:
+            errs.append(f"{new}: уже есть в {'/'.join(path[:-1])}")
+    return errs
+
+
+def bulk_pairs(items, disks):
+    """[(src, dst, метка, allow)] по всем дискам + карта меток [(путь, имя, диск)].
+    allow=1 — цель занята, но сама уезжает в этом же списке (обмен именами)."""
+    srcs = {full_path(p, d) for p, _ in items for d in disks.get(p, ())}
+    pairs, labels = [], []
+    for path, new in items:
+        for disk in sorted(disks.get(path, ())):
+            src = full_path(path, disk)
+            dst = full_path(path[:-1] + (new,), disk)
+            pairs.append((src, dst, str(len(pairs)), "1" if dst in srcs else "0"))
+            labels.append((path, new, disk))
+    return pairs, labels
+
+
+def bulk_script(pairs):
+    # Переименование в две фазы: сперва временные имена, затем конечные.
+    # mv -n может вернуть 0, ничего не переместив; после него проверяем device+inode.
+    rows = "".join(f"{src}\t{dst}\t{i}\t{allow}\n"
+                   for src, dst, i, allow in pairs)
+    lines = [
+        "TAB=$(printf '\\t')",
+        "move_noclobber() {",
+        "    from=$1; to=$2",
+        '    [ -e "$from" ] || [ -L "$from" ] || return 1',
+        "    before=$(stat -c '%d:%i' -- \"$from\" 2>/dev/null) || return 1",
+        '    [ -n "$before" ] || return 1',
+        '    mv -nT -- "$from" "$to" 2>/dev/null || return 1',
+        "    after=$(stat -c '%d:%i' -- \"$to\" 2>/dev/null) || return 1",
+        '    [ "$before" = "$after" ] || return 1',
+        '    if [ -e "$from" ] || [ -L "$from" ]; then',
+        "        current=$(stat -c '%d:%i' -- \"$from\" 2>/dev/null) || current=",
+        '        [ "$current" != "$before" ] || return 1',
+        '    fi',
+        '    return 0',
+        '}',
+        "busy=0",
+    ]
+
+    def read_rows(body):
+        lines.append('while IFS="$TAB" read -r s d i a; do')
+        lines.extend(body)
+        lines.extend((f"done <<'{BULK_EOF}'", rows.rstrip("\n"), BULK_EOF))
+
+    read_rows([
+        '    [ -n "$s" ] || continue',
+        '    t="$s.diskmap-$$-$i"',
+        '    if [ -e "$t" ] || [ -L "$t" ]; then',
+        '        printf \'ERR %s временное имя занято\\n\' "$i"; busy=1; continue',
+        '    fi',
+        '    if [ "$a" = 0 ] && { [ -e "$d" ] || [ -L "$d" ]; } && ! [ "$s" -ef "$d" ]; then',
+        '        printf \'BUSY %s\\n\' "$i"; busy=1',
+        '    fi',
+    ])
+    lines.extend([
+        'if [ "$busy" = 0 ]; then',
+        '    fail_at=-1',
+    ])
+    read_rows([
+        '        [ -n "$s" ] || continue',
+        '        t="$s.diskmap-$$-$i"',
+        '        if move_noclobber "$s" "$t"; then',
+        '            :',
+        '        else',
+        '            printf \'ERR %s не удалось безопасно переместить во временное имя\\n\' "$i"',
+        '            fail_at="$i"; break',
+        '        fi',
+    ])
+    lines.append('    if [ "$fail_at" -ge 0 ]; then')
+    read_rows([
+        '            [ -n "$s" ] || continue',
+        '            t="$s.diskmap-$$-$i"',
+        '            if [ -e "$t" ] || [ -L "$t" ]; then',
+        '                if ! move_noclobber "$t" "$s"; then',
+        '                    printf \'ERR %s откат не удался; файл сохранён как %s\\n\' "$i" "$t"',
+        '                fi',
+        '            fi',
+    ])
+    lines.append('    else')
+    read_rows([
+        '            [ -n "$s" ] || continue',
+        '            t="$s.diskmap-$$-$i"',
+        '            if move_noclobber "$t" "$d"; then',
+        '                printf \'OK %s\\n\' "$i"',
+        '            else',
+        '                printf \'ERR %s цель занята или перемещение не удалось\\n\' "$i"',
+        '                if ! move_noclobber "$t" "$s"; then',
+        '                    printf \'ERR %s откат не удался; файл сохранён как %s\\n\' "$i" "$t"',
+        '                fi',
+        '            fi',
+    ])
+    lines.extend(['    fi', 'fi'])
+    return "\n".join(lines)
+
+
+def rekey_many(mapping, changes):
+    """Переносит ключи-пути по списку [(old, new)] разом: сначала снимаем все старые,
+    потом ставим новые — иначе обмен a↔b затрёт соседа."""
+    moved = {}
+    for old, new in changes:
+        n = len(old)
+        for k in list(mapping):
+            if k[:n] == old:
+                moved[new + k[n:]] = mapping.pop(k)
+    mapping.update(moved)
+
+
+def rekey_paths_many(paths, changes):
+    """То же для множества путей (раскрытые каталоги)."""
+    out = set()
+    for p in paths:
+        for old, new in changes:
+            n = len(old)
+            if p[:n] == old:
+                p = new + p[n:]
+                break
+        out.add(p)
+    return out
+
+
+def move_subtrees(tree, disks, sizes, changes):
+    """Переносит несколько узлов одной папки разом (обмен именами безопасен)."""
+    node = tree
+    for part in changes[0][0][:-1]:
+        node = node[part]
+    taken = {}
+    for old, _ in changes:
+        if old[-1] in node:
+            taken[old[-1]] = node.pop(old[-1])
+    for old, new in changes:
+        if old[-1] in taken:
+            node[new[-1]] = taken[old[-1]]
+    rekey_many(disks, changes)
+    rekey_many(sizes, changes)
+    rekey_many(TIMES, changes)
+
+
+def confirm_rename(stdscr, items, disks):
+    """Экран подтверждения: старое → новое [диски]. True — нажали y."""
+    stdscr.timeout(-1)
+    while True:
+        h, w = stdscr.getmaxyx()
+        room = max(h - 2, 1)
+        stdscr.erase()
+        for y, (path, new) in enumerate(items[:room]):
+            ds = ", ".join(sorted(disks.get(path, ())))
+            add_line(stdscr, y, f"{path[-1]}  →  {new}   [{ds}]")
+        if len(items) > room:
+            add_line(stdscr, room, f"…ещё {len(items) - room}")
+        add_line(stdscr, h - 1, f"Переименовать {len(items)}? y — да, любая другая — отмена")
+        stdscr.refresh()
+        key = stdscr.getkey()
+        if key != "KEY_RESIZE":
+            return key in ("y", "Y")
+
+
+def bulk_rename(stdscr, tree, disks, sizes, paths):
+    """Правка имён в редакторе для строк из одной папки (файлы и каталоги вперемешку).
+    → (сообщение, итог, [(старый путь, новый путь)]); итог: ok / fail / rescan."""
+    if not paths:
+        return "нечего переименовывать", "fail", []
+    if any(len(p) < 2 for p in paths):
+        return TOP_MSG, "fail", []
+    if len({p[:-1] for p in paths}) != 1:
+        return "выделены строки из разных папок — B правит имена внутри одной папки", "fail", []
+    # в heredoc уходит полный путь, так что табы и переводы строк опасны в любой его части
+    usable = [p for p in paths if not any(c in part for part in p for c in "\n\r\t")]
+    skipped = len(paths) - len(usable)
+    if not usable:
+        return "имена с табами/переводами строк в редакторе не правятся", "fail", []
+    lines, err = edit_names(stdscr, [p[-1] for p in usable])
+    if err:
+        return err, "fail", []
+    items, err = bulk_from_lines(usable, lines)
+    if err:
+        return err, "fail", []
+    errs = bulk_errors(items, tree)
+    if errs:
+        text = "; ".join(errs[:3])
+        return text + (f"; …ещё {len(errs) - 3}" if len(errs) > 3 else ""), "fail", []
+    if not confirm_rename(stdscr, items, disks):
+        return "переименование отменено", "fail", []
+    return apply_renames(tree, disks, sizes, items, skipped)
+
+
+def apply_renames(tree, disks, sizes, items, skipped=0):
+    """Общий путь для R и B: items [(путь, новое имя)] одной папки → скрипт на дисках →
+    правка дерева. → (сообщение, итог, [(старый путь, новый путь)]); итог: ok / fail / rescan."""
+    pairs, labels = bulk_pairs(items, disks)
+    if not pairs:
+        return "не найдены диски для этих строк", "fail", []
+    script = bulk_script(pairs)
+    if len(script.encode("utf-8", "surrogateescape")) > BULK_MAX:
+        return f"слишком много имён для одной команды ({len(items)}) — правьте частями", "fail", []
+    try:
+        out = run(script)
+    except RuntimeError as e:
+        return f"переименование: {e}", "fail", []
+    done, errs = set(), []
+    for line in out.splitlines():
+        status, _, rest = line.partition(" ")
+        idx, _, text = rest.partition(" ")
+        try:
+            k = int(idx)
+        except ValueError:
+            continue
+        if not 0 <= k < len(labels):
+            continue
+        path, new, disk = labels[k]
+        if status == "OK":
+            done.add(k)
+        elif status == "BUSY":
+            errs.append(f"{path[-1]} → {new} [{disk}]: имя занято")
+        elif status == "ERR":
+            hint = clean(text)                 # у mv причина в конце строки
+            hint = hint if len(hint) <= 100 else "…" + hint[-99:]
+            errs.append(f"{path[-1]} [{disk}]: {hint or 'mv не сработал'}")
+    if len(done) == len(pairs):
+        changed = [(p, p[:-1] + (n,)) for p, n in items]
+        if len(items) == 1:               # диски берём до переноса ключей
+            ds = ", ".join(sorted(disks.get(items[0][0], ())))
+            note = f"✎ {items[0][1]} [{ds}]"
+        else:
+            note = f"✎ переименовано: {len(items)}"
+        move_subtrees(tree, disks, sizes, changed)
+        if skipped:
+            note += f" (пропущено {skipped})"
+        return note, "ok", changed
+    text = "; ".join(errs[:3]) or "переименование не удалось"
+    if len(errs) > 3:
+        text += f"; …ещё {len(errs) - 3}"
+    if done:
+        return f"переименовано частично ({len(done)} из {len(pairs)}); {text}", "rescan", []
+    return text, "fail", []
+
+
+def rename_one(tree, disks, sizes, path, new):
+    """R: одно имя — тот же путь, что и у B (проверки, двухфазный скрипт, откат)."""
+    if len(path) < 2:
+        return TOP_MSG, "fail", []
+    if any(c in part for part in path for c in "\n\r\t"):
+        return "имена с табами/переводами строк не правятся", "fail", []
+    items = [(path, new)]
+    errs = bulk_errors(items, tree)
+    if errs:
+        return errs[0], "fail", []
+    return apply_renames(tree, disks, sizes, items)
+
+# ---------- перемещение (rsync на самом сервере) ----------
+
+KEY_MOVE = ("m",)
+# -rlt: данные, симлинки, время. Владельца и права не трогаем — на exFAT/NTFS они вызывают
+# ошибки. Для ext4 можно задать DISKMAP_RSYNC_OPTS="-a".
+RSYNC_OPTS = env_split("DISKMAP_RSYNC_OPTS", "-rlt") or ["-rlt"]
+
+# Глобальные опции используются и перемещением, и копированием. Не позволяем
+# пользовательским параметрам удалять содержимое назначения или менять команду
+# на удалённой стороне. Удаление источников разрешено только для штатного m.
+RSYNC_SOURCE_REMOVAL_OPTIONS = {"--remove-source-files", "--remove-sent-files"}
+RSYNC_BLOCKED_OPTIONS = RSYNC_SOURCE_REMOVAL_OPTIONS | {
+    "--rsync-path", "--remote-option",
+}
+
+
+def rsync_option_error(options=None, *, allow_source_removal=False, operation="копирования"):
+    """Текст ошибки для опасных глобальных опций rsync, иначе ''."""
+    options = RSYNC_OPTS if options is None else options
+    blocked = set(RSYNC_BLOCKED_OPTIONS)
+    if allow_source_removal:
+        blocked.difference_update(RSYNC_SOURCE_REMOVAL_OPTIONS)
+    bad = []
+    for option in options:
+        name = option.split("=", 1)[0].lower()
+        short_remote_option = (option.startswith("-") and not option.startswith("--")
+                               and "M" in option[1:])
+        blocked_long_prefix = (name.startswith("--") and any(
+            candidate.startswith(name) for candidate in (*blocked, "--delete")
+        ))
+        if (name in blocked or name.startswith("--delete")
+                or blocked_long_prefix or short_remote_option):
+            bad.append(option)
+    if not bad:
+        return ""
+    shown = ", ".join(dict.fromkeys(bad[:4]))
+    more = f" и ещё {len(bad) - 4}" if len(bad) > 4 else ""
+    return (f"опасные опции rsync для {operation}: {shown}{more}; "
+            "уберите их из DISKMAP_RSYNC_OPTS")
+
+
+def copy_option_error(options=None):
+    """Текст ошибки, если глобальные опции rsync небезопасны для копирования."""
+    return rsync_option_error(options, operation="копирования")
+
+
+PARTIAL_DIR = ".rsync-partial"           # недокачанное лежит тут, а не под настоящим именем
+MOVE_LEFT = "__diskmap_left__"
+MOVE_FAST = "__diskmap_fast__"
+PROG_RE = re.compile(r"^\s*([\d,]+)\s+(\d+)%")
+RSYNC_SUMMARY_RE = re.compile(r"^(?:sent [\d,]+ bytes\s+received |total size is )")
+SKIP_LINES = ("sending incremental file list", "building file list", "created directory ")
+
+
+def is_rsync_status_line(line):
+    """Отличает служебные строки rsync от имён файлов с похожими префиксами."""
+    return (line in SKIP_LINES[:1]
+            or line.startswith(SKIP_LINES[1:])
+            or bool(RSYNC_SUMMARY_RE.match(line)))
+
+
+def moving_now():
+    return any(j["state"] == "run" and j.get("kind") == "move" for j in JOBS)
+
+
+def has_ctl(s):
+    return any(c in s for c in "\n\r\t")
+
+
+def node_at(tree, path):
+    node = tree
+    for part in path:
+        node = node[part]
+    return node
+
+
+def confirm_lines(stdscr, lines, question):
+    """Экран подтверждения с произвольными строками. True — нажали y."""
+    stdscr.timeout(-1)
+    while True:
+        h, _ = stdscr.getmaxyx()
+        room = max(h - 2, 1)
+        stdscr.erase()
+        for y, line in enumerate(lines[:room]):
+            add_line(stdscr, y, line)
+        if len(lines) > room:
+            add_line(stdscr, room, f"…ещё {len(lines) - room}")
+        add_line(stdscr, h - 1, question)
+        stdscr.refresh()
+        key = stdscr.getkey()
+        if key != "KEY_RESIZE":
+            return key in ("y", "Y")
+
+
+def move_preflight(dest, names):
+    """Проверка на сервере до запуска: есть ли rsync, папка назначения, свободное место
+    и какие из names там уже есть (индексы). RuntimeError — сбой транспорта."""
+    q = shlex.quote
+    lines = [f"d={q(dest)}",
+             "command -v rsync >/dev/null 2>&1 || echo NORSYNC",
+             "p=$d",
+             'while [ ! -d "$p" ] && [ "$p" != / ]; do p=$(dirname -- "$p"); done',
+             'if [ -d "$d" ]; then echo DIR; else echo NODIR; fi',
+             'df -Pk -- "$p" 2>/dev/null | awk \'NR==2 {print "FREE " $4}\'']
+    for i, name in enumerate(names):
+        t = f'"$d"/{q(name)}'
+        lines.append(f'if [ -e {t} ] || [ -L {t} ]; then echo "EXISTS {i}"; fi')
+    info = {"rsync": True, "dir": False, "free": None, "exists": []}
+    for line in run("\n".join(lines)).splitlines():
+        if line == "NORSYNC":
+            info["rsync"] = False
+        elif line == "DIR":
+            info["dir"] = True
+        elif line.startswith("FREE "):
+            try:
+                info["free"] = int(line[5:]) * 1024
+            except ValueError:
+                pass
+        elif line.startswith("EXISTS "):
+            try:
+                info["exists"].append(int(line[7:]))
+            except ValueError:
+                pass
+    return info
+
+
+def move_script(srcs, dirs, dest, create):
+    """sh-скрипт для сервера. Быстрый путь: если объект на той же файловой системе, что и
+    назначение, и такого имени там нет — `mv -nT` (без перезаписи, с точной трактовкой цели).
+    Всё остальное — rsync с удалением источника после успешной передачи;
+    затем (только при коде 0) подсчёт оставшегося и удаление пустых папок-источников.
+    --ignore-existing: ничего в назначении не перезаписываем; такие файлы остаются в источнике."""
+    q = shlex.quote
+    opts = " ".join(q(o) for o in RSYNC_OPTS)
+    dq = q(dest.rstrip("/") + "/")
+    lines = []
+    if create:
+        lines.append(f"mkdir -p -- {q(dest)} || exit 99")
+    lines += [
+        f"dd=$(stat -c %d -- {q(dest)} 2>/dev/null)",
+        "fast=0",
+        # Проверяем результат mv -nT по inode: код 0 не гарантирует перенос.
+        "move_noclobber() {",
+        "    from=$1; to=$2",
+        '    [ -e "$from" ] || [ -L "$from" ] || return 1',
+        "    before=$(stat -c %d:%i -- \"$from\" 2>/dev/null) || return 1",
+        '    [ -n "$before" ] || return 1',
+        '    mv -nT -- "$from" "$to" 2>/dev/null || return 1',
+        '    [ ! -e "$from" ] && [ ! -L "$from" ] || return 1',
+        "    after=$(stat -c %d:%i -- \"$to\" 2>/dev/null) || return 1",
+        '    [ "$before" = "$after" ]',
+        "}",
+        "set --",
+    ]
+    for src in srcs:
+        lines.append(f's={q(src)}; t={dq}"$(basename -- "$s")"; '
+                     'sd=$(stat -c %d -- "$s" 2>/dev/null)')
+        lines.append('if [ -n "$dd" ] && [ "$sd" = "$dd" ] && [ ! -e "$t" ] && [ ! -L "$t" ] '
+                     '&& move_noclobber "$s" "$t"; then fast=$((fast+1)); '
+                     'else set -- "$@" "$s"; fi')
+    lines += [
+        f"printf '{MOVE_FAST}%s\\n' \"$fast\"",
+        "rc=0",
+        'if [ "$#" -gt 0 ]; then',
+        "    rsync " + opts + " --no-inc-recursive --info=progress2,name1 --outbuf=N "
+        f"--remove-source-files --ignore-existing --partial-dir={PARTIAL_DIR} "
+        f'-- "$@" {dq}',
+        "    rc=$?",
+        "fi",
+        'if [ "$rc" -eq 0 ]; then',
+        "    left=0",
+        '    if [ "$#" -gt 0 ]; then left=$(find "$@" ! -type d 2>/dev/null | wc -l); fi',
+        f"    printf '{MOVE_LEFT}%s\\n' \"$left\"",
+    ]
+    if dirs:
+        lines.append(f"    find {' '.join(q(x) for x in dirs)} -depth -type d -empty -delete 2>/dev/null")
+    lines += ["fi", 'exit "$rc"']
+    return "\n".join(lines)
+
+
+def start_move(plan, dest, create, total):
+    """plan: [(путь, диск, источник, это_папка)]. Запускает rsync в фоне; прогресс — в JOBS
+    (статус-бар), итог — в NOTES. Возвращает текст для футера."""
+    if deleting_now():
+        return "идёт удаление — перемещение недоступно (x — остановить)"
+    option_error = rsync_option_error(allow_source_removal=True, operation="перемещения")
+    if option_error:
+        return f"перемещение: {option_error}"
+    srcs = [src for _, _, src, _ in plan]
+    dirs = [src for _, _, src, is_dir in plan if is_dir]
+    script = move_script(srcs, dirs, dest, create)
+    if SSH_HOST:
+        argv = ["ssh", *SSH_OPTS, "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+                SSH_HOST, "sh -c " + shlex.quote(script)]
+    else:
+        argv = ["sh", "-c", script]
+    errf, errpath = temp_log("log-")
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=errf, start_new_session=True)
+    except OSError as e:
+        if errpath:
+            _unlink(errpath)
+        return f"не удалось запустить: {e}"
+    finally:
+        if errf is not subprocess.DEVNULL:
+            errf.close()
+
+    n = len(plan)
+    job = {"name": plan[0][0][-1] if n == 1 else f"{n} объектов", "cur": "",
+           "done": 0, "total": total, "t0": time.monotonic(), "state": "run",
+           "cancel": False, "src": None, "proc": proc, "phase": "move", "kind": "move", "fast": 0}
+    JOBS[:] = [j for j in JOBS if j["state"] == "run"]
+    JOBS.append(job)
+
+    def handle(line, left):
+        if not line:
+            return left
+        if line.startswith(MOVE_FAST):
+            try:
+                job["fast"] = int(line[len(MOVE_FAST):])
+            except ValueError:
+                pass
+            return left
+        if line.startswith(MOVE_LEFT):
+            try:
+                return int(line[len(MOVE_LEFT):])
+            except ValueError:
+                return left
+        m = PROG_RE.match(line)
+        if m:
+            job["done"] = int(m.group(1).replace(",", ""))
+            if not job["total"] and int(m.group(2)) > 0:        # размер неизвестен — по процентам
+                job["total"] = job["done"] * 100 // int(m.group(2))
+        elif not is_rsync_status_line(line):
+            job["cur"] = os.path.basename(line.rstrip("/")) or line
+        return left
+
+    def worker():
+        left, buf = None, b""
+        try:
+            while True:
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                parts = re.split(rb"[\r\n]", buf)
+                buf = parts.pop()
+                for raw in parts:
+                    left = handle(raw.decode("utf-8", "replace").strip(), left)
+        except OSError:
+            pass
+        if buf:
+            left = handle(buf.decode("utf-8", "replace").strip(), left)
+        rc = proc.wait()
+        err = _error_line(errpath) if errpath else ""
+        if errpath:
+            _unlink(errpath)
+        if job["cancel"]:
+            note = "■ перемещение отменено (часть файлов уже перенесена)"
+        elif rc == 0 and left:
+            note = (f"✔ перемещено в {dest}, но в источнике осталось файлов: {left} "
+                    "(они уже были в назначении, их не трогали)")
+        elif rc == 0:
+            note = f"✔ перемещено в {dest}"
+        else:
+            note = (f"перемещение: rsync код {rc}" + (f" — {err}" if err else "") +
+                    "; не перенесённое осталось на месте")
+        if job["fast"] and rc == 0 and not job["cancel"]:
+            note += f" (⚡ мгновенно: {job['fast']})"
+        AUTO_RESCAN.append(note)              # браузер перечитает дерево и покажет итог
+        job["state"] = "done"
+
+    threading.Thread(target=worker, daemon=True).start()
+    return ""                             # статус-бар в футере появится сам
+
+
+def move_items(stdscr, tree, disks, sizes, paths):
+    """m: спрашивает назначение на сервере, проверяет, показывает подтверждение и запускает
+    перемещение в фоне. Переносятся копии со ВСЕХ дисков, где лежит строка; всё сливается
+    в одну папку назначения без перезаписи."""
+    if moving_now():
+        return "перемещение уже идёт — x остановит его"
+    if copying_now():
+        return "идёт копирование — перемещение недоступно (x — остановить)"
+    if deleting_now():
+        return "идёт удаление — перемещение недоступно (x — остановить)"
+    option_error = rsync_option_error(allow_source_removal=True, operation="перемещения")
+    if option_error:
+        return f"перемещение: {option_error}"
+    if not paths:
+        return "нечего перемещать"
+    if any(len(p) < 2 for p in paths):
+        return "верхнюю папку перемещать нельзя"
+    chosen = set(paths)
+    top = [p for p in dict.fromkeys(paths)                 # вложенные строки не нужны
+           if not any(p[:i] in chosen for i in range(1, len(p)))]
+    ds0 = disks.get(top[0])
+    if not ds0:
+        return f"{top[0][-1]}: не найден диск"
+    base = f"{MOUNT}/{min(ds0)}/" + "/".join(top[0][:-1])
+    text = prompt_edit(stdscr, "Переместить в [Tab]: ", base.rstrip("/") + "/",
+                       completion_base=base)
+    if not text:
+        return "перемещение отменено"
+    dest = posixpath.normpath(posixpath.join(base.rstrip("/") + "/", text))
+    if has_ctl(dest):
+        return "в пути назначения табы или переводы строк"
+    if not dest.startswith(MOUNT + "/"):
+        return f"назначение должно быть внутри {MOUNT}/"
+    dest_disk = dest[len(MOUNT) + 1:].split("/")[0]
+
+    plan, skipped, errs = [], 0, []
+    for p in top:
+        ds = disks.get(p, set())
+        if not ds:
+            errs.append(f"{p[-1]}: не найден диск")
+            continue
+        is_dir = isinstance(node_at(tree, p), dict)
+        for disk in sorted(ds):                          # копии со ВСЕХ дисков
+            src = full_path(p, disk)
+            if has_ctl(src):
+                errs.append(f"{p[-1]} [{disk}]: в пути табы или переводы строк")
+            elif posixpath.dirname(src) == dest:
+                skipped += 1
+            elif dest == src or dest.startswith(src + "/"):
+                errs.append(f"{p[-1]}: нельзя переместить папку в саму себя")
+            else:
+                plan.append((p, disk, src, is_dir))
+    uniq = list(dict.fromkeys(p for p, _, _, _ in plan))   # строки дерева без дублей по дискам
+    unames = [p[-1] for p in uniq]
+    dup = sorted({n for n in unames if unames.count(n) > 1})
+    if dup:
+        errs.append(f"{', '.join(dup[:3])}: одинаковые имена в разных папках")
+    if errs:
+        return "; ".join(errs[:3]) + (f"; …ещё {len(errs) - 3}" if len(errs) > 3 else "")
+    if not plan:
+        return "всё уже лежит в этой папке"
+
+    try:
+        info = move_preflight(dest, [p[-1] for p, _, _, _ in plan])
+    except RuntimeError as e:
+        return f"перемещение: {e}"
+    if not info["rsync"]:
+        return "на сервере не найден rsync"
+
+    multi = any(len(disks.get(p, ())) > 1 for p in uniq)
+    # то, что уедет мгновенным mv (тот же диск, имени в назначении нет), в прогресс rsync не входит
+    fast_idx = {i for i, (_, disk, _, _) in enumerate(plan)
+                if disk == dest_disk and i not in info["exists"]}
+    # у склеенной строки размер по дискам неизвестен (sizes — оценка сверху):
+    # тогда общий объём не задаём, прогресс возьмётся из процентов rsync
+    slow_total = 0 if multi else sum(sizes.get(p, 0) for i, (p, _, _, _) in enumerate(plan)
+                                     if i not in fast_idx)
+    total = sum(sizes.get(p, 0) for p in uniq)
+    # свободное место нужно только для переноса на другой диск
+    need = sum(sizes.get(p, 0) for p in uniq
+               if any(d != dest_disk for d in disks.get(p, ())))
+    low_space = info["free"] is not None and need > info["free"]
+    if low_space and not multi:
+        return f"не хватает места: нужно {human(need)}, свободно {human(info['free'])}"
+
+    lines = [f"→ {dest}"]
+    if not info["dir"]:
+        lines.append("⚠ папки назначения нет — будет создана")
+    if low_space:
+        lines.append(f"⚠ места может не хватить: до {human(need)}, свободно {human(info['free'])}")
+    clash = list(dict.fromkeys(plan[i][0][-1] for i in info["exists"] if 0 <= i < len(plan)))
+    if clash:
+        lines.append("⚠ уже есть в назначении, сливаем без перезаписи: "
+                     + ", ".join(clash[:5]) + ("…" if len(clash) > 5 else ""))
+    if multi:
+        lines.append("ℹ переносим копии со всех дисков; одинаковые файлы с разных дисков "
+                     "остаются в источнике")
+    if skipped:
+        lines.append(f"ℹ уже в этой папке, пропущено: {skipped}")
+    if fast_idx:
+        lines.append("ℹ ⚡ — мгновенно (тот же диск, без копирования)")
+    for i, (p, disk, _, is_dir) in enumerate(plan):
+        approx = "≤" if len(disks.get(p, ())) > 1 else " "
+        lines.append(f"{'⚡' if i in fast_idx else ' '} {p[-1]}{'/' if is_dir else ''}"
+                     f"  [{disk}]  {approx}{human(sizes.get(p, 0))}")
+    if not confirm_lines(stdscr, lines,
+                         f"Переместить {len(plan)} ({'≤' if multi else ''}{human(total)})? "
+                         "y — да, любая другая — отмена"):
+        return "перемещение отменено"
+    return start_move(plan, dest, not info["dir"], slow_total)
+
+# ---------- копирование к себе (rsync с сервера на этот ПК) ----------
+
+KEY_COPY = ("c",)
+
+
+def copying_now():
+    return any(j["state"] == "run" and j.get("kind") == "copy" for j in JOBS)
+
+
+def deleting_now():
+    return any(j["state"] == "run" and j.get("kind") == "delete" for j in JOBS)
+
+
+def nearest_existing(path):
+    """Ближайший существующий предок (для замера свободного места)."""
+    while path and not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    return path or "/"
+
+
+def remote_has_rsync():
+    """True/False; RuntimeError — сбой транспорта."""
+    out = run("command -v rsync >/dev/null 2>&1 && echo OK || echo NO")
+    return "OK" in out.split()
+
+
+def copy_target_inside_source(source, dest):
+    """True, если локальное назначение равно источнику или находится внутри него.
+
+    realpath нужен, чтобы обнаруживать обход проверки через символьную ссылку
+    или через симлинк в одном из родительских каталогов назначения.
+    """
+    source_real = os.path.realpath(source)
+    dest_real = os.path.realpath(dest)
+    try:
+        return os.path.commonpath((source_real, dest_real)) == source_real
+    except ValueError:                         # например, разные диски/тома
+        return False
+
+
+def copy_argv(sources, dest):
+    """Команда rsync: источники (на сервере или локально) → папка dest на этом ПК.
+    -s: пути с пробелами и кавычками не разбираются удалённым shell.
+    Ничего не перезаписываем; недокачанное лежит в PARTIAL_DIR и докачивается."""
+    option_error = copy_option_error()
+    if option_error:
+        raise ValueError(option_error)
+    argv = ["rsync", *RSYNC_OPTS, "-s", "--no-inc-recursive",
+            "--info=progress2,name1", "--outbuf=N",
+            "--ignore-existing", f"--partial-dir={PARTIAL_DIR}"]
+    if SSH_HOST:
+        ssh = ["ssh", *SSH_OPTS, "-o", "ServerAliveInterval=15",
+               "-o", "ServerAliveCountMax=4"]
+        argv += ["-e", shlex.join(ssh)]
+        sources = [f"{SSH_HOST}:{s}" for s in sources]
+    return [*argv, "--", *sources, dest.rstrip("/") + "/"]
+
+
+def start_copy(plan, dest, total):
+    """plan: [(путь, диск, источник, это_папка)]. Копирует в фоне: по одному запуску rsync
+    на диск. Прогресс — в JOBS (статус-бар), итог — в NOTES. Возвращает '' или ошибку."""
+    if deleting_now():
+        return "идёт удаление — копирование недоступно (x — остановить)"
+    option_error = copy_option_error()
+    if option_error:
+        return f"копирование: {option_error}"
+    try:
+        os.makedirs(dest, exist_ok=True)
+    except OSError as e:
+        return f"{dest}: {e}"
+    runs = {}
+    for _, disk, src, _ in plan:
+        runs.setdefault(disk, []).append(src)
+    uniq = list(dict.fromkeys(p for p, _, _, _ in plan))
+    # При неизвестном размере не выводим % из rsync: progress2 учитывает и файлы,
+    # пропущенные --ignore-existing, поэтому такой процент может никогда не достичь 100.
+
+    job = {"name": uniq[0][-1] if len(uniq) == 1 else f"{len(uniq)} объектов", "cur": "",
+           "done": 0, "total": total, "t0": time.monotonic(), "state": "run",
+           "cancel": False, "src": None, "proc": None, "phase": "get", "kind": "copy"}
+    JOBS[:] = [j for j in JOBS if j["state"] == "run"]
+    JOBS.append(job)
+
+    def handle(line, base):
+        """Строка вывода rsync → обновляет job. Возвращает байты текущего запуска или None."""
+        if not line:
+            return None
+        m = PROG_RE.match(line)
+        if m:
+            cur = int(m.group(1).replace(",", ""))
+            job["done"] = base + cur
+            return cur
+        if not is_rsync_status_line(line):
+            job["cur"] = os.path.basename(line.rstrip("/")) or line
+        return None
+
+    def pump(proc, base):
+        """Читает вывод rsync до конца. Возвращает последнее значение «передано»."""
+        last, buf = 0, b""
+        try:
+            while True:
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                parts = re.split(rb"[\r\n]", buf)
+                buf = parts.pop()
+                for raw in parts:
+                    got = handle(raw.decode("utf-8", "replace").strip(), base)
+                    if got is not None:
+                        last = got
+        except OSError:
+            pass
+        if buf:
+            got = handle(buf.decode("utf-8", "replace").strip(), base)
+            if got is not None:
+                last = got
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        return last
+
+    def worker():
+        errs, base, cancelled, warned = [], 0, False, False
+        for disk, sources in runs.items():
+            if job["cancel"]:
+                cancelled = True
+                break
+            errf, errpath = temp_log("log-")
+            try:
+                proc = subprocess.Popen(copy_argv(sources, dest), stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=errf,
+                                        start_new_session=True)
+            except (OSError, ValueError) as e:
+                if errpath:
+                    _unlink(errpath)
+                errs.append(f"[{disk}]: не удалось запустить: {e}")
+                continue
+            finally:
+                if errf is not subprocess.DEVNULL:
+                    errf.close()
+            job["proc"] = proc
+            if job["cancel"]:                  # отмену нажали, пока процесс запускался
+                _signal(proc, signal.SIGTERM)
+            base += pump(proc, base)
+            rc = proc.wait()
+            err = _error_line(errpath) if errpath else ""
+            if errpath:
+                _unlink(errpath)
+            if job["cancel"]:
+                cancelled = True
+                break
+            if rc == 24:                       # файл исчез во время копирования
+                warned = True
+            elif rc:
+                errs.append(f"[{disk}]: rsync код {rc}" + (f" — {err}" if err else ""))
+        if cancelled:
+            note = (f"■ копирование отменено (в {dest} может лежать недокачанное "
+                    f"в {PARTIAL_DIR}; повторный запуск продолжит)")
+        elif errs:
+            note = ("копирование: " + "; ".join(errs[:2])
+                    + (f"; …ещё {len(errs) - 2}" if len(errs) > 2 else "")
+                    + "; повторный запуск докачает")
+        elif warned:
+            note = f"✔ скопировано в {dest} (часть файлов исчезла во время копирования)"
+        else:
+            note = f"✔ скопировано в {dest}"
+        NOTES.append(note)                    # сначала сообщение, потом снимаем статус
+        job["state"] = "done"
+
+    threading.Thread(target=worker, daemon=True).start()
+    return ""
+
+
+def copy_items(stdscr, tree, disks, sizes, paths):
+    """c: спрашивает локальную папку, проверяет, показывает подтверждение и копирует в фоне.
+    Файл берётся с одного диска, папка — со всех (содержимое сливается без перезаписи)."""
+    if copying_now():
+        return "копирование уже идёт — x остановит его"
+    if moving_now():
+        return "идёт перемещение — копирование недоступно (x — остановить)"
+    if deleting_now():
+        return "идёт удаление — копирование недоступно (x — остановить)"
+    option_error = copy_option_error()
+    if option_error:
+        return f"копирование: {option_error}"
+    if not paths:
+        return "нечего копировать"
+    if not shutil.which("rsync"):
+        return "на этом ПК не найден rsync"
+    chosen = set(paths)
+    top = [p for p in dict.fromkeys(paths)                 # вложенные строки не нужны
+           if not any(p[:i] in chosen for i in range(1, len(p)))]
+
+    text = prompt_edit(stdscr, "Копировать в: ", EXTRACT_DEFAULT)
+    if not text:
+        return "копирование отменено"
+    dest = os.path.abspath(os.path.expanduser(text))
+    if has_ctl(dest):
+        return "в пути назначения табы или переводы строк"
+
+    plan, errs = [], []
+    for p in top:
+        ds = disks.get(p)
+        if not ds:
+            errs.append(f"{p[-1]}: не найден диск")
+            continue
+        is_dir = isinstance(node_at(tree, p), dict)
+        for disk in (sorted(ds) if is_dir else [min(ds)]):
+            src = full_path(p, disk)
+            if has_ctl(src):
+                errs.append(f"{p[-1]} [{disk}]: в пути табы или переводы строк")
+            elif not SSH_HOST and copy_target_inside_source(src, dest):
+                errs.append(f"{p[-1]}: нельзя копировать папку в саму себя")
+            else:
+                plan.append((p, disk, src, is_dir))
+    names = [p[-1] for p in top]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        errs.append(f"{', '.join(dup[:3])}: одинаковые имена в разных папках")
+    if errs:
+        return "; ".join(errs[:3]) + (f"; …ещё {len(errs) - 3}" if len(errs) > 3 else "")
+
+    if SSH_HOST:
+        try:
+            if not remote_has_rsync():
+                return "на сервере не найден rsync"
+        except RuntimeError as e:
+            return f"копирование: {e}"
+    try:
+        free = shutil.disk_usage(nearest_existing(dest)).free
+    except OSError as e:
+        return f"{dest}: {e}"
+
+    multi = any(is_dir and len(disks.get(p, ())) > 1 for p, _, _, is_dir in plan)
+    total = sum(sizes.get(p, 0) for p in top)
+    # Свободное место могло уменьшиться из-за .rsync-partial после прерванного
+    # запуска. Полная оценка тогда завышает остаток, поэтому не блокируем докачку:
+    # показываем предупреждение и оставляем окончательное решение пользователю.
+    multi_source = any(len(disks.get(p, ())) > 1 for p in top)
+    approx = "≤" if multi_source else ""
+    lines = [f"→ {dest}   (свободно {human(free)})"]
+    if not os.path.isdir(dest):
+        lines.append("⚠ папки назначения нет — будет создана")
+    if total > free:
+        lines.append(f"⚠ места может не хватить: до {human(total)}")
+    clash = [p[-1] for p in top if os.path.lexists(os.path.join(dest, p[-1]))]
+    if clash:
+        lines.append("⚠ уже есть в папке, существующие файлы не трогаем: "
+                     + ", ".join(clash[:5]) + ("…" if len(clash) > 5 else ""))
+    if multi:
+        lines.append("ℹ папка есть на нескольких дисках — копируем со всех, одинаковое пропускается")
+    for p in top:
+        is_dir = isinstance(node_at(tree, p), dict)
+        selected_disks = sorted({d for q, d, _, _ in plan if q == p})
+        ds = ", ".join(selected_disks)
+        mark = "≤" if len(disks.get(p, ())) > 1 else " "
+        lines.append(f"  {p[-1]}{'/' if is_dir else ''}  [{ds}]  {mark}{human(sizes.get(p, 0))}")
+        if not is_dir and len(disks.get(p, ())) > 1:
+            lines.append(f"    ℹ копии есть на {', '.join(sorted(disks[p]))}; берём только с {ds}")
+    if not confirm_lines(stdscr, lines,
+                         f"Скопировать {len(top)} ({approx}{human(total)})? "
+                         "y — да, любая другая — отмена"):
+        return "копирование отменено"
+    # При коллизиях progress2 включает размеры уже существующих файлов в знаменатель.
+    # Поэтому показываем байты и неопределённый индикатор, а не ложный процент.
+    progress_total = 0 if multi_source or clash else total
+    return start_copy(plan, dest, progress_total)
+
+# ---------- удаление выбранных объектов ----------
+
+KEY_DELETE = ("d",)
+
+
+def delete_source_allowed(src, disk):
+    """True только для объекта строго внутри корня указанного диска в MOUNT."""
+    if (not disk or disk in (".", "..") or "/" in disk
+            or not posixpath.isabs(src)):
+        return False
+    mount = posixpath.normpath(MOUNT or "/")
+    root = posixpath.normpath(posixpath.join(mount, disk))
+    source = posixpath.normpath(src)
+    return source.startswith(root.rstrip("/") + "/")
+
+
+def delete_script(sources):
+    """Удаляет только перечисленные пути; symlink удаляется как ссылка, не разыменовывается.
+
+    Печатает START/OK/ERR/MISS с индексом для статуса и итогового сообщения.
+    Все пути передаются как shell-литералы, rm получает -- перед ними.
+    """
+    lines = ["failed=0"]
+    for i, src in enumerate(sources):
+        lines.extend([
+            f"s={shlex.quote(src)}",
+            f"printf 'START {i}\\n'",
+            'if [ -e "$s" ] || [ -L "$s" ]; then',
+            f"    if rm -rf -- \"$s\"; then printf 'OK {i}\\n'; "
+            f"else printf 'ERR {i}\\n'; failed=1; fi",
+            f"else printf 'MISS {i}\\n'",
+            "fi",
+        ])
+    lines.append('exit "$failed"')
+    return "\n".join(lines)
+
+
+def start_delete(plan):
+    """plan: [(путь, диск, источник, это_папка)]. Удаляет в фоне и запускает пересканирование."""
+    if extracting_now():
+        return "идёт фоновая задача — удаление недоступно (x — остановить)"
+    if not plan:
+        return "нечего удалять"
+    sources = []
+    for path, disk, src, is_dir in plan:
+        if len(path) == 1 and is_dir:
+            return "отказ: верхнюю папку диска удалять нельзя"
+        if has_ctl(src) or not delete_source_allowed(src, disk):
+            return f"отказ: путь удаления вне диска {disk} или содержит управляющие символы: {src}"
+        if src != full_path(path, disk):
+            return f"отказ: путь не соответствует выбранному объекту: {src}"
+        sources.append(src)
+
+    script = delete_script(sources)
+    if SSH_HOST:
+        argv = ["ssh", *SSH_OPTS, "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+                SSH_HOST, "sh -c " + shlex.quote(script)]
+    else:
+        argv = ["sh", "-c", script]
+    errf, errpath = temp_log("log-")
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=errf, start_new_session=True)
+    except OSError as e:
+        if errpath:
+            _unlink(errpath)
+        return f"не удалось запустить удаление: {e}"
+    finally:
+        if errf is not subprocess.DEVNULL:
+            errf.close()
+
+    job = {"name": plan[0][0][-1] if len(plan) == 1 else f"{len(plan)} объектов",
+           "cur": "", "done": 0, "total": len(plan), "t0": time.monotonic(),
+           "state": "run", "cancel": False, "src": None, "proc": proc,
+           "phase": "delete", "kind": "delete"}
+    JOBS[:] = [j for j in JOBS if j["state"] == "run"]
+    JOBS.append(job)
+
+    outcomes = {"ok": 0, "err": 0, "miss": 0}
+
+    def handle(line):
+        status, _, raw_idx = line.partition(" ")
+        if status == "START":
+            try:
+                idx = int(raw_idx)
+                if 0 <= idx < len(plan):
+                    job["cur"] = plan[idx][0][-1]
+            except ValueError:
+                pass
+        elif status in ("OK", "ERR", "MISS"):
+            try:
+                idx = int(raw_idx)
+            except ValueError:
+                return
+            if not 0 <= idx < len(plan):
+                return
+            outcomes[status.lower()] += 1
+            job["done"] = sum(outcomes.values())
+
+    def worker():
+        buf = b""
+        try:
+            while True:
+                chunk = os.read(proc.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                parts = re.split(rb"[\r\n]", buf)
+                buf = parts.pop()
+                for raw in parts:
+                    handle(raw.decode("utf-8", "replace").strip())
+        except OSError:
+            pass
+        if buf:
+            handle(buf.decode("utf-8", "replace").strip())
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        rc = proc.wait()
+        err = _error_line(errpath) if errpath else ""
+        if errpath:
+            _unlink(errpath)
+
+        if job["cancel"]:
+            note = (f"■ удаление прервано: удалено объектов {outcomes['ok']} из {len(plan)}; "
+                    "часть текущей папки могла быть удалена")
+        elif outcomes["err"] or rc:
+            note = (f"удаление завершилось частично: успешно {outcomes['ok']} из {len(plan)}"
+                    + (f"; {err}" if err else f"; код {rc}"))
+        elif outcomes["miss"]:
+            note = (f"✔ удалено объектов: {outcomes['ok']} "
+                    f"(ещё {outcomes['miss']} уже отсутствовали)")
+        else:
+            note = f"✔ удалено объектов: {outcomes['ok']}"
+        AUTO_RESCAN.append(note)
+        job["state"] = "done"
+
+    threading.Thread(target=worker, daemon=True).start()
+    return ""
+
+
+def delete_items(stdscr, tree, disks, sizes, paths):
+    """d: безвозвратно удаляет выбранные объекты со всех дисков, где они существуют."""
+    if extracting_now():
+        return "идёт фоновая задача — удаление недоступно (x — остановить)"
+    if not paths:
+        return "нечего удалять"
+    if any(len(p) == 1 and isinstance(node_at(tree, p), dict) for p in paths):
+        return "верхнюю папку диска удалять нельзя"
+
+    chosen = set(paths)
+    top = [p for p in dict.fromkeys(paths)
+           if not any(p[:i] in chosen for i in range(1, len(p)))]
+    plan, errs = [], []
+    for path in top:
+        ds = disks.get(path, set())
+        if not ds:
+            errs.append(f"{path[-1]}: не найден диск")
+            continue
+        is_dir = isinstance(node_at(tree, path), dict)
+        for disk in sorted(ds):                 # удаляем все физические копии этой строки
+            src = full_path(path, disk)
+            if has_ctl(src):
+                errs.append(f"{path[-1]} [{disk}]: в пути табы или переводы строк")
+            elif not delete_source_allowed(src, disk):
+                errs.append(f"{path[-1]} [{disk}]: путь выходит за пределы диска")
+            else:
+                plan.append((path, disk, src, is_dir))
+    if errs:
+        return "; ".join(errs[:3]) + (f"; …ещё {len(errs) - 3}" if len(errs) > 3 else "")
+    if not plan:
+        return "нечего удалять"
+
+    lines = ["⚠ УДАЛЕНИЕ БЕЗВОЗВРАТНОЕ — корзины нет"]
+    if len(plan) != len(top):
+        lines.append(f"ℹ будет удалено физических копий: {len(plan)}")
+    for path in top:
+        selected = [(disk, src, is_dir) for p, disk, src, is_dir in plan if p == path]
+        disks_text = ", ".join(disk for disk, _, _ in selected)
+        is_dir = isinstance(node_at(tree, path), dict)
+        lines.append(f"  {path[-1]}{'/' if is_dir else ''}  [{disks_text}]  "
+                     f"{human(sizes.get(path, 0))}")
+        if len(selected) > 1:
+            lines.append(f"    ℹ удалим копии со всех дисков: {disks_text}")
+    question = (f"Безвозвратно удалить {len(top)} объектов / {len(plan)} копий? "
+                "y — удалить, любая другая клавиша — отмена")
+    if not confirm_lines(stdscr, lines, question):
+        return "удаление отменено"
+    return start_delete(plan)
+
+
+# ---------- размеры ----------
+
+def human(n):
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+
+# ---------- список папок и дерево ----------
+
+def get_items():
+    out = run(f"find {pattern()} -mindepth 1 -maxdepth 1 -printf '%f\\0'")
+    return sorted({n for n in out.split("\0") if n and n not in EXCLUDE})
+
+
+def ensure(root, parts):
+    node = root
+    for part in parts:
+        child = node.get(part)
+        if not isinstance(child, dict):
+            child = node[part] = {}
+        node = child
+    return node
+
+
+def to_ts(s):
+    """Метка времени из вывода find; пусто/мусор/отрицательное — 0.0."""
+    try:
+        return max(float(s), 0.0)
+    except ValueError:
+        return 0.0
+
+
+def build_tree(names):
+    root, disks, files, file_sizes = {}, {}, {}, {}
+    TIMES.clear()
+    for name in names:
+        # NUL-разделители позволяют безопасно обрабатывать пробелы и табы в путях.
+        # %T@ — время изменения, %B@ — время создания (birth time, findutils ≥ 4.9).
+        out = run(f"find {pattern(name)} -printf '%y%s %T@ %B@\\0%p\\0'").split("\0")
+        for kind_size, path in zip(out[0::2], out[1::2]):
+            if len(kind_size) < 2 or not path:
+                continue
+            kind = kind_size[0]
+            raw_size, _, rest = kind_size[1:].partition(" ")
+            mt_s, _, bt_s = rest.partition(" ")
+            try:
+                size = int(raw_size)
+            except ValueError:
+                size = 0
+            rel = path[len(MOUNT) + 1:].split("/")
+            disk, parts = rel[0], tuple(rel[1:])
+            if not parts:
+                continue
+            mt, bt = to_ts(mt_s), to_ts(bt_s)
+            if bt <= 0:
+                bt = mt                      # birth time неизвестен — берём mtime
+            old = TIMES.get(parts)
+            if old:                          # на нескольких дисках: свежий mtime, ранний btime
+                mt = max(mt, old[0])
+                bt = min(bt, old[1]) if old[1] > 0 and bt > 0 else max(bt, old[1])
+            TIMES[parts] = (mt, bt)
+            if kind == "d":
+                ensure(root, parts)
+            else:
+                ensure(root, parts[:-1]).setdefault(parts[-1], None)
+                files.setdefault(parts, set()).add(disk)
+                # Одинаковый относительный файл на разных дисках учитываем один раз.
+                file_sizes[parts] = max(file_sizes.get(parts, 0), size)
+            disks.setdefault(parts, set()).add(disk)
+
+    # Размер каталога — сумма размеров уникальных файлов внутри него.
+    sizes = {}
+    for parts, size in file_sizes.items():
+        for depth in range(1, len(parts) + 1):
+            parent = parts[:depth]
+            sizes[parent] = sizes.get(parent, 0) + size
+
+    # Источник файловой системы для каждого диска (findmnt — там, где диски смонтированы).
+    devices = {}
+    for disk in sorted({d for ds in disks.values() for d in ds}):
+        out = run(f"findmnt --noheadings --raw --target {shlex.quote(f'{MOUNT}/{disk}')} "
+                  "--output SOURCE 2>/dev/null").strip()
+        devices[disk] = out.splitlines()[0].strip() if out else "?"
+
+    # Каталог всегда побеждает файл с тем же именем — сообщаем о потере.
+    for parts, ds in files.items():
+        node = root
+        for part in parts:
+            node = node.get(part) if isinstance(node, dict) else None
+        if isinstance(node, dict):
+            NOTES.append(f"{'/'.join(parts)}: файл ({', '.join(sorted(ds))}) скрыт каталогом")
+    return root, disks, sizes, devices
+
+
+# ---------- сортировка ----------
+
+def sort_items(node, path=()):
+    """Элементы узла в текущем порядке; папки всегда выше файлов."""
+    items = sorted(node.items(), key=lambda kv: kv[0].lower())
+    if SORT["mode"] == "name":
+        if SORT["rev"]:
+            items.reverse()
+    else:
+        i = 0 if SORT["mode"] == "mtime" else 1
+        # по умолчанию новые сверху; sort стабильный — равные остаются по имени
+        items.sort(key=lambda kv: TIMES.get(path + (kv[0],), (0, 0))[i],
+                   reverse=not SORT["rev"])
+    items.sort(key=lambda kv: kv[1] is None)      # стабильно: папки вперёд
+    return items
+
+
+def sort_label():
+    if SORT["mode"] == "name":
+        d = "Я→А" if SORT["rev"] else "А→Я"
+    else:
+        d = "старые сверху" if SORT["rev"] else "новые сверху"
+    return f"сортировка: {SORT_LABEL[SORT['mode']]} ({d})"
+
+
+def fmt_date(path):
+    ts = TIMES.get(path, (0, 0))[0 if SORT["mode"] == "mtime" else 1]
+    return time.strftime("%Y-%m-%d", time.localtime(ts)) if ts > 0 else "—"
+
+
+def all_paths(node, path=()):
+    for name, child in sort_items(node, path):
+        p = path + (name,)
+        yield p
+        if isinstance(child, dict):
+            yield from all_paths(child, p)
+
+
+def make_filter(matches):
+    hit = set(matches)
+    anc = {p[:i] for p in matches for i in range(1, len(p))}
+
+    def ok(p):
+        return p in anc or p in hit or any(p[:i] in hit for i in range(1, len(p)))
+
+    return ok, anc
+
+
+def flatten(node, expanded, ok=None, path=(), prefix="", top=True):
+    rows = []
+    items = [kv for kv in sort_items(node, path)
+             if ok is None or ok(path + (kv[0],))]
+    for i, (name, child) in enumerate(items):
+        last = i == len(items) - 1
+        p = path + (name,)
+        conn = "" if top else ("\\__ " if last else "|__ ")
+        rows.append((p, prefix + conn, name, child))
+        if isinstance(child, dict) and p in expanded:
+            ext_ = "" if top else ("    " if last else "|   ")
+            rows += flatten(child, expanded, ok, p, prefix + ext_, False)
+    return rows
+
+
+def next_match(matches, pos, cur_path, step):
+    if not matches:
+        return None
+    here = pos.get(cur_path, -1)
+    if step > 0:
+        for p in matches:
+            if pos[p] > here:
+                return p
+        return matches[0]
+    for p in reversed(matches):
+        if pos[p] < here:
+            return p
+    return matches[-1]
+
+# ---------- экраны ----------
+
+def show_message(stdscr, text):
+    stdscr.erase()
+    add_line(stdscr, 0, text)
+    stdscr.refresh()
+
+
+def show_error(stdscr, err):
+    stdscr.timeout(-1)
+    lines = str(err).splitlines()
+    show_message(stdscr, f"Ошибка: {lines[0] if lines else 'неизвестная'}  (любая клавиша)")
+    stdscr.getkey()
+
+
+def prompt(stdscr, text):
+    PV.hide()                                  # картинка не должна перекрывать ввод
+    stdscr.timeout(-1)
+    h, w = stdscr.getmaxyx()
+    stdscr.move(h - 1, 0)
+    stdscr.clrtoeol()
+    add_line(stdscr, h - 1, text)
+    curses.echo()
+    try:
+        curses.curs_set(1)
+    except curses.error:
+        pass
+    try:
+        raw = stdscr.getstr(h - 1, min(len(text), max(w - 2, 0)), 1000)
+        s = raw.decode(errors="surrogateescape")
+    finally:
+        curses.noecho()
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+    return s.strip()
+
+
+def complete_path_component(text, pos, base):
+    """Каталоги для Tab в поле назначения перемещения.
+
+    Относительные пути разрешаются относительно base, абсолютные — как есть.
+    Возвращает (matches, start, end, typed_prefix). Ищет только каталоги: поле
+    назначения move_items всегда трактуется как каталог.
+    """
+    before = text[:pos]
+    start = before.rfind("/") + 1
+    parent_text = before[:start]
+    typed = before[start:]
+
+    end = text.find("/", pos)
+    if end < 0:
+        end = len(text)
+
+    if any(not c.isprintable() for c in text[:pos]):
+        return [], start, end, typed
+
+    parent = posixpath.normpath(
+        posixpath.join(base.rstrip("/") + "/", parent_text)
+    ) if parent_text else posixpath.normpath(base)
+    mount = posixpath.normpath(MOUNT or "/")
+    inside_mount = parent == mount or parent.startswith(mount.rstrip("/") + "/")
+    # Разрешаем пройти по абсолютному пути от / к MOUNT, например / -> /mnt,
+    # но не показываем соседние каталоги за пределами разрешённого корня.
+    ancestor_of_mount = parent != mount and mount.startswith(parent.rstrip("/") + "/")
+    if not inside_mount and not ancestor_of_mount:
+        return [], start, end, typed
+
+    # NUL-разделитель сохраняет имена с пробелами и любыми обычными символами.
+    # Управляющие символы намеренно отбрасываем: move_items их не принимает.
+    cmd = (f"find -- {shlex.quote(parent)} -mindepth 1 -maxdepth 1 "
+           "-type d -printf '%f\\0' 2>/dev/null || true")
+    try:
+        output = run(cmd, timeout=5)
+    except RuntimeError as e:
+        NOTES.append(f"Tab: {e}")
+        return [], start, end, typed
+
+    names = output.split("\0")
+    matches = sorted({
+        name for name in names
+        if name
+        and name.startswith(typed)
+        and (typed.startswith(".") or not name.startswith("."))
+        and all(c.isprintable() for c in name)
+        and "/" not in name
+        and (
+            inside_mount
+            or posixpath.normpath(posixpath.join(parent, name)) == mount
+            or mount.startswith(posixpath.normpath(posixpath.join(parent, name)).rstrip("/") + "/")
+        )
+    }, key=str.casefold)
+    return matches, start, end, typed
+
+
+def completion_common_prefix(names):
+    """Общий префикс имён каталогов; пустая строка для пустого списка."""
+    return os.path.commonprefix(names) if names else ""
+
+
+def completion_lines(names, width, height):
+    """Компактный список совпадений для отображения над строкой ввода."""
+    if not names or height <= 0:
+        return []
+    width = max(width, 8)
+    lines, line = [], ""
+    for name in names:
+        item = name + "/"
+        addition = item if not line else "  " + item
+        if line and len(line) + len(addition) > width - 1:
+            lines.append(line)
+            line = item
+        else:
+            line += addition
+    if line:
+        lines.append(line)
+    if len(lines) > height:
+        hidden = sum(max(1, len(x.split("  "))) for x in lines[height - 1:])
+        lines = lines[:height - 1] + [f"… ещё {hidden} каталогов"]
+    return lines
+
+
+def prompt_edit(stdscr, label, initial="", completion_base=None):
+    """Ввод строки с готовым текстом: ←/→ и Ctrl-B/Ctrl-F, Home/End и Ctrl-A/Ctrl-E,
+    Backspace, Delete и Ctrl-D, Ctrl-U — стереть до начала, Ctrl-W — слово, Ctrl-K — до
+    конца, Ctrl-Y — вставить стёртое, Enter — принять, Esc — отмена. Если задан
+    completion_base, Tab дополняет имена каталогов на локальной/удалённой стороне.
+    Возвращает текст или None, если отменили."""
+    PV.hide()                                  # картинка не должна перекрывать ввод
+    stdscr.timeout(-1)
+    try:
+        curses.curs_set(1)
+    except curses.error:
+        pass
+    buf, pos, start = list(initial), len(initial), 0
+    kill = []                                  # последнее стёртое (для Ctrl-Y)
+    last_tab = None                            # повторный Tab показывает варианты
+    shown_matches, shown_message = None, ""
+    try:
+        while True:
+            h, w = stdscr.getmaxyx()
+            room = max(w - len(label) - 2, 1)
+            start = max(0, min(start, pos))    # горизонтальная прокрутка за курсором
+            if pos - start >= room:
+                start = pos - room + 1
+            # Дерево остаётся на stdscr. Подсказки выводим отдельным маленьким
+            # окном над строкой ввода: оно перекрывает только нижние 4 строки,
+            # а следующий stdscr.refresh() автоматически возвращает их фон.
+            if shown_matches is not None:
+                panel_limit = min(4, max(h - 2, 0))
+                lines = completion_lines(shown_matches, w, panel_limit)
+            elif shown_message:
+                lines = [shown_message]
+            else:
+                lines = []
+
+            # Восстанавливаем экранную основу (дерево) перед повторным выводом
+            # панели: подсказки предыдущего нажатия не должны оставаться на экране.
+            try:
+                stdscr.touchwin()
+            except curses.error:
+                pass
+            stdscr.move(h - 1, 0)
+            stdscr.clrtoeol()
+            add_line(stdscr, h - 1, label + "".join(buf[start:start + room]))
+            try:
+                stdscr.move(h - 1, min(len(label) + pos - start, w - 1))
+            except curses.error:
+                pass
+            stdscr.refresh()
+
+            if lines and h > 2:
+                panel_h = min(len(lines), 4, h - 2)
+                panel_y = h - 1 - panel_h
+                try:
+                    panel = curses.newwin(panel_h, w, panel_y, 0)
+                    panel.erase()
+                    for y, line in enumerate(lines[:panel_h]):
+                        add_line(panel, y, line)
+                    panel.noutrefresh()
+                    # Панель не должна перемещать курсор из поля ввода.
+                    curses.setsyx(h - 1, min(len(label) + pos - start, w - 1))
+                    curses.doupdate()
+                except curses.error:
+                    # В очень маленьком/нестандартном терминале ввод важнее списка.
+                    pass
+            try:
+                ch = stdscr.get_wch()
+            except curses.error:
+                continue
+            except KeyboardInterrupt:          # Ctrl-C — как отмена
+                return None
+            if ch in ("\n", "\r") or ch == curses.KEY_ENTER:
+                value = "".join(buf)
+                # Пути могут законно начинаться/заканчиваться пробелами.
+                return value if completion_base is not None else value.strip()
+            if ch == "\x1b":
+                return None
+            if ch == "\t" and completion_base is not None:
+                current = "".join(buf)
+                matches, comp_start, comp_end, typed = complete_path_component(
+                    current, pos, completion_base)
+                if not matches:
+                    shown_matches, shown_message = None, "нет подходящих каталогов"
+                    last_tab = None
+                    continue
+
+                signature = (current, pos, tuple(matches))
+                if len(matches) == 1:
+                    replacement = matches[0]
+                    tail = current[comp_end:]
+                    if not tail.startswith("/"):
+                        replacement += "/"
+                    updated = current[:comp_start] + replacement + tail
+                    buf, pos = list(updated), comp_start + len(replacement)
+                    shown_matches, shown_message, last_tab = None, "", None
+                else:
+                    common = completion_common_prefix(matches)
+                    if len(common) > len(typed):
+                        tail = current[comp_end:]
+                        updated = current[:comp_start] + common + tail
+                        buf, pos = list(updated), comp_start + len(common)
+                        last_tab = (updated, pos, tuple(matches))
+                        shown_matches, shown_message = None, ""
+                    elif last_tab == signature:
+                        shown_matches, shown_message = matches, ""
+                    else:
+                        # Как в Bash: первый Tab оставляет общий префикс,
+                        # повторный Tab показывает список вариантов.
+                        shown_matches, shown_message = None, ""
+                        last_tab = signature
+                continue
+            if ch != "\t":
+                last_tab = None
+                shown_matches, shown_message = None, ""
+            if ch in ("\x7f", "\b") or ch == curses.KEY_BACKSPACE:
+                if pos:
+                    del buf[pos - 1]
+                    pos -= 1
+            elif ch in (curses.KEY_DC, "\x04"):              # Delete / Ctrl-D
+                del buf[pos:pos + 1]
+            elif ch in (curses.KEY_LEFT, "\x02"):            # ← / Ctrl-B
+                pos = max(pos - 1, 0)
+            elif ch in (curses.KEY_RIGHT, "\x06"):           # → / Ctrl-F
+                pos = min(pos + 1, len(buf))
+            elif ch in (curses.KEY_HOME, "\x01"):
+                pos = 0
+            elif ch in (curses.KEY_END, "\x05"):
+                pos = len(buf)
+            elif ch == "\x15":                 # Ctrl-U
+                kill = buf[:pos]
+                del buf[:pos]
+                pos = 0
+            elif ch == "\x0b":                 # Ctrl-K
+                kill = buf[pos:]
+                del buf[pos:]
+            elif ch == "\x19":                 # Ctrl-Y
+                buf[pos:pos] = kill
+                pos += len(kill)
+            elif ch == "\x17":                 # Ctrl-W
+                i = pos
+                while i and buf[i - 1] == " ":
+                    i -= 1
+                while i and buf[i - 1] != " ":
+                    i -= 1
+                kill = buf[i:pos]
+                del buf[i:pos]
+                pos = i
+            elif isinstance(ch, str) and ch.isprintable():
+                buf.insert(pos, ch)
+                pos += 1
+    finally:
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+
+
+def browse_timeout(preview=False, extracting=False, playing=False, sticky_until=None, now=None):
+    """Таймаут curses до следующего обновления; нужен в том числе для сгорания sticky."""
+    waits = []
+    if preview:
+        waits.append(100)
+    if extracting:
+        waits.append(200)
+    if playing:
+        waits.append(400)
+    if sticky_until is not None:
+        now = time.monotonic() if now is None else now
+        remaining = max(1, int((sticky_until - now) * 1000))
+        waits.append(min(remaining, 1000))
+    return min(waits) if waits else -1
+
+
+def scroll(cur, top, view):
+    return min(max(top, cur - view + 1), cur)
+
+
+def menu(stdscr, items, cur=0):
+    stdscr.timeout(-1)
+    if not items:
+        return None, 0
+    cur, top = max(0, min(cur, len(items) - 1)), 0
+    while True:
+        h, _ = stdscr.getmaxyx()
+        view = max(h - 1, 1)
+        top = scroll(cur, top, view)
+        stdscr.erase()
+        for y, name in enumerate(items[top:top + view]):
+            sel = top + y == cur
+            add_line(stdscr, y, f"{'> ' if sel else '  '}{name}", ATTR_SEL if sel else 0)
+        add_line(stdscr, h - 1, f"j/k выбор  l открыть  q выход   [{cur + 1}/{len(items)}]")
+        stdscr.refresh()
+
+        key = stdscr.getkey()
+        new = navigate(key, cur, len(items), view)
+        if new is not None:
+            cur = new
+        elif key in KEY_OPEN:
+            return items[cur], cur
+        elif key == "q":
+            return None, cur
+
+
+def draw_rows(stdscr, rows, top, view, cur, lo, hi, expanded, disks, sizes, devices,
+              width=None):
+    """Дерево слева, справа колонки: устройство, (дата при сортировке по времени) и размер.
+    width — ширина области дерева (когда справа показывается превью)."""
+    h, w = stdscr.getmaxyx()
+    w = width or w
+    visible = rows[top:top + view]
+    tags = []
+    for row in visible:
+        devs = sorted({re.sub(r"^/dev/sd(?=[a-z][0-9]+$)", "", devices.get(d, "?"))
+                       for d in disks.get(row[0], ())})
+        tags.append(clean("[" + ", ".join(devs) + "]") if devs else "")
+
+    size_width = 9
+    date_width = 11 if SORT["mode"] != "name" else 0
+    dev_width = min(max((len(t) for t in tags), default=0), 24, max(0, w // 4))
+    size_col = w - size_width - 1
+    date_col = size_col - date_width
+    dev_col = date_col - dev_width - 2 if dev_width else date_col
+    left_width = max(1, dev_col - 2)
+
+    for y, (path, pre, nm, child) in enumerate(visible):
+        if child is None:
+            mark = "  "
+        elif not child:
+            mark = "· "                      # пустой каталог
+        else:
+            mark = "▾ " if path in expanded else "▸ "
+        idx = top + y
+        sel = idx == cur
+        vis = lo is not None and lo <= idx <= hi
+        attr = ATTR_SEL if sel else (ATTR_VIS if vis else (ATTR_DIR if child else 0))
+        left = f"{'>' if sel else ' '}{'*' if vis else ' '}{pre}{mark}{nm}"
+        add_line(stdscr, y, clean(left)[:left_width], attr)
+        if dev_width and tags[y]:
+            add_line(stdscr, y, tags[y][:dev_width], attr, dev_col)
+        if date_width:
+            add_line(stdscr, y, f"{fmt_date(path):>10}", attr, date_col)
+        add_line(stdscr, y, f"{human(sizes.get(path, 0)):>{size_width}}"[-size_width:],
+                 attr, size_col)
+
+# ---------- сохранение положения в дереве ----------
+
+def state_path():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "diskmap", "state.json")
+
+
+def load_state():
+    try:
+        with open(state_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(key, value):
+    data = load_state()
+    data[key] = value
+    path = state_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except (OSError, ValueError):
+        pass
+
+
+def browse(stdscr, tree, disks, sizes, devices, name):
+    """'back' — меню, 'rescan' — перечитать дерево, None — выход.
+    Раскрытые папки и курсор запоминаются на диск при любом выходе (в т.ч. при r)."""
+    key = f"{SSH_HOST}:{name}"
+    st = {}
+    try:
+        return _browse(stdscr, tree, disks, sizes, devices, load_state().get(key, {}), st)
+    finally:
+        if "cur" in st:
+            save_state(key, {"cur": list(st["cur"]),
+                             "open": sorted(list(p) for p in st["open"])})
+
+
+def _browse(stdscr, tree, disks, sizes, devices, saved, st):
+    order = list(all_paths(tree))
+    pos = {p: i for i, p in enumerate(order)}
+    root_open = {(k,) for k in tree}
+    expanded, cur, top = set(root_open), 0, 0
+
+    # восстанавливаем раскрытые папки и позицию курсора
+    if "open" in saved:
+        expanded = set()
+        for p in saved["open"]:
+            try:
+                p = tuple(p)
+                if p and isinstance(node_at(tree, p), dict):
+                    expanded.add(p)
+            except (KeyError, TypeError):
+                pass
+    want = tuple(saved.get("cur", ()))
+    idx = {r[0]: i for i, r in enumerate(flatten(tree, expanded))}
+    cur = 0
+    for n in range(len(want), 0, -1):          # файла нет (перемещён) — ближайший родитель
+        if want[:n] in idx:
+            cur = idx[want[:n]]
+            break
+    top = max(0, cur - stdscr.getmaxyx()[0] // 2)
+
+    query, matches, ok, msg = "", [], None, take_notes()
+    anchor = None                                  # якорь визуального выделения (путь)
+    sticky = None                                  # (текст, до когда) — сообщение в футере
+
+    def remapped(changes):
+        """После переименований: переносим раскрытые ветки и пересчитываем фильтр."""
+        nonlocal order, pos, matches, ok, expanded, query
+        expanded = rekey_paths_many(expanded, changes)
+        order = list(all_paths(tree))
+        pos = {p: i for i, p in enumerate(order)}
+        if query:
+            words = query.lower().split()
+            matches = [p for p in order if all(wd in p[-1].lower() for wd in words)]
+            if matches:
+                ok, anc = make_filter(matches)
+                expanded |= anc
+            else:                                  # совпадений не осталось — снимаем фильтр
+                query, matches, ok = "", [], None
+
+    while True:
+        rows = flatten(tree, expanded, ok)
+        if not rows:
+            return "back"
+        cur = max(0, min(cur, len(rows) - 1))
+        h, w = stdscr.getmaxyx()
+        view = max(h - 1, 1)
+        top = scroll(cur, top, view)
+
+        lo = hi = None
+        if anchor is not None:
+            ai = next((i for i, r in enumerate(rows) if r[0] == anchor), cur)
+            lo, hi = min(ai, cur), max(ai, cur)
+
+        stdscr.erase()
+        draw_rows(stdscr, rows, top, view, cur, lo, hi, expanded, disks, sizes, devices,
+                  int(w * PREVIEW_FRAC) if PV.on else None)
+
+        footer = ("l откр (txt ред.)  V выдел  R имя  B vim  m перем  c копир  d удал  p путь  s сорт  e архив  "
+                  "i превью  h назад  x стоп  r обнов  / фильтр  q выход")
+        if query:
+            footer = f"фильтр: {query} [{len(matches)}]  n/N дальше/назад  Esc сбросить  q выход"
+        if anchor is not None:
+            sel_rows = rows[lo:hi + 1]
+            n_files = sum(1 for r in sel_rows if r[3] is None)
+            footer = (f"VISUAL: {n_files} файл. / {len(sel_rows) - n_files} пап.  "
+                      "l открыть (txt — ред.)  B vim  m перем  c копир  d удал  p пути  V/Esc отмена  q выход")
+        if not msg:
+            msg = take_notes()                   # сюда же попадают ошибки mpv из фона
+        if msg:
+            sticky, msg = (msg, time.monotonic() + 5), ""
+        if sticky and time.monotonic() >= sticky[1]:
+            sticky = None                        # сообщение протухло по времени
+        status = extract_status(w)               # статус-бар распаковки
+        if status:
+            footer = status                      # прогресс важнее подтверждения
+        elif sticky:
+            footer = sticky[0]
+        add_line(stdscr, h - 1, footer)
+        stdscr.refresh()
+
+        path, _, _, child = rows[cur]
+        st["cur"], st["open"] = path, set(expanded)   # для сохранения положения
+        disk = first_disk(disks, path)
+        target = None
+
+        # превью: одиночная картинка (до PREVIEW_MAX) или видео (теперь работает и в визуальном режиме)
+        e_ = ext(path[-1])
+        if (PV.on and child is None and disk
+                and (e_ in VIDEO_EXT
+                     or (e_ in IMAGE_EXT and sizes.get(path, 0) <= PREVIEW_MAX))):
+            PV.request((full_path(path, disk), path[-1]))
+        else:
+            PV.request(None)
+        PV.tick(w, h)
+
+        # Просыпаемся для превью/фоновых задач и для истечения сообщения,
+        # даже если пользователь не нажимает клавиши.
+        stdscr.timeout(browse_timeout(
+            preview=PV.pending(), extracting=extracting_now(), playing=playing_now(),
+            sticky_until=sticky[1] if sticky else None))
+        if AUTO_RESCAN:                          # перемещение закончилось — обновляем дерево
+            while AUTO_RESCAN:                   # pop, а не extend+clear: без потери записей
+                NOTES.append(AUTO_RESCAN.pop(0))
+            return "rescan"
+        try:
+            key = stdscr.getkey()
+        except curses.error:
+            continue
+        sticky = None                            # любая клавиша убирает сообщение
+
+        if key == "KEY_RESIZE":
+            PV.hide()                            # координаты изменились — перерисуем
+            continue
+        if key == "i":
+            msg = PV.toggle()
+            continue
+
+        # ---------- общее для обоих режимов ----------
+        new = navigate(key, cur, len(rows), view)
+        if new is not None:
+            cur = new
+            continue
+        if key == "x":
+            stopped = stop_playback()
+            cancelled = cancel_jobs()
+            if stopped and cancelled:
+                msg = "■ плеер и фоновая задача остановлены"
+            elif cancelled:
+                msg = "■ останавливаю фоновую задачу…"
+            elif stopped:
+                msg = "■ плеер остановлен"
+            else:
+                msg = "нечего останавливать"
+            continue
+        if (key in KEY_BULK or key in KEY_RENAME) and moving_now():
+            msg = "идёт перемещение — переименовать можно после него (x — остановить)"
+            continue
+        if key in KEY_DELETE:
+            # с выделением — выделенные строки, без — строка под курсором
+            picked = [r[0] for r in rows[lo:hi + 1]] if anchor is not None else [path]
+            msg = delete_items(stdscr, tree, disks, sizes, picked)
+            if msg == "":                        # удаление запущено — снимаем выделение
+                anchor = None
+            continue
+        if key in KEY_MOVE:
+            # с выделением — выделенные строки, без — строка под курсором
+            picked = [r[0] for r in rows[lo:hi + 1]] if anchor is not None else [path]
+            msg = move_items(stdscr, tree, disks, sizes, picked)
+            if msg == "":                        # перенос запущен — снимаем выделение
+                anchor = None
+            continue
+        if key in KEY_COPY:
+            # с выделением — выделенные строки, без — строка под курсором
+            picked = [r[0] for r in rows[lo:hi + 1]] if anchor is not None else [path]
+            msg = copy_items(stdscr, tree, disks, sizes, picked)
+            if msg == "":                        # копирование запущено — снимаем выделение
+                anchor = None
+            continue
+        if key in KEY_BULK:
+            # с выделением — выделенные строки, без — содержимое папки под курсором
+            picked = ([r[0] for r in rows[lo:hi + 1]] if anchor is not None
+                      else bulk_targets(tree, path, child, ok))
+            msg, state, changed = bulk_rename(stdscr, tree, disks, sizes, picked)
+            if state == "rescan":
+                NOTES.append(msg)                # сообщение переживёт пересканирование
+                return "rescan"
+            if state == "ok":
+                anchor = None                    # переименовано — снимаем выделение
+                remapped(changed)
+                target = dict(changed).get(path, path)
+        if key in ("s", "S"):
+            # s — следующий режим сортировки, S — направление
+            if key == "s":
+                SORT["mode"] = SORT_MODES[(SORT_MODES.index(SORT["mode"]) + 1) % len(SORT_MODES)]
+            else:
+                SORT["rev"] = not SORT["rev"]
+            save_state(SORT_KEY, dict(SORT))
+            order = list(all_paths(tree))
+            pos = {p: i for i, p in enumerate(order)}
+            if query:
+                words = query.lower().split()
+                matches = [p for p in order if all(wd in p[-1].lower() for wd in words)]
+            rows = flatten(tree, expanded, ok)
+            cur = next((i for i, r in enumerate(rows) if r[0] == path), cur)   # курсор остаётся на своём файле
+            msg = sort_label()
+            continue
+        if key == "q":
+            return None
+
+        # ---------- визуальный режим ----------
+        if anchor is not None:
+            if key in KEY_VIS or key == "\x1b":
+                anchor = None
+            elif key == "p":
+                picked = pick(rows, lo, hi, disks, dirs=True)   # каталоги тоже копируем
+                anchor = None
+                msg = copy_paths(picked)
+            elif key in KEY_OPEN:
+                picked = pick(rows, lo, hi, disks)
+                anchor = None
+                msg = open_picked(stdscr, picked) if picked else "в выделении нет файлов"
+            continue
+
+        # ---------- обычный режим ----------
+        if key in KEY_VIS:
+            anchor = path
+        elif key == "p":
+            msg = copy_paths([(path, disk)]) if disk else f"{path[-1]}: не найден диск"
+        elif key in KEY_RENAME:
+            if not disk:
+                msg = f"{path[-1]}: не найден диск"
+            elif len(path) == 1:               # верхняя папка — пункт меню, её имя нужно другим скриптам
+                msg = TOP_MSG
+            else:
+                new = prompt_edit(stdscr, "Новое имя: ", path[-1])
+                if new is None:
+                    msg = "переименование отменено"
+                else:
+                    msg, state, changed = rename_one(tree, disks, sizes, path, new)
+                    if state == "rescan":
+                        NOTES.append(msg)      # сообщение переживёт пересканирование
+                        return "rescan"
+                    if state == "ok":
+                        remapped(changed)
+                        target = changed[0][1]
+        elif key == "e":
+            if child is not None or not disk:
+                msg = "выбери файл-архив"
+            else:
+                remote = full_path(path, disk)
+                try:
+                    kind = archive_kind(remote)
+                except RuntimeError as e:
+                    msg = f"{path[-1]}: {e}"
+                    continue
+                if not kind:
+                    msg = take_notes() or f"{path[-1]}: не похоже на архив (tar, zip, rar, 7z)"
+                else:
+                    dest = prompt(stdscr, f"Распаковать в [{EXTRACT_DEFAULT}]: ")
+                    msg = extract(remote, path[-1], kind, dest, sizes.get(path, 0))
+        elif key in KEY_OPEN and child is None:
+            msg = open_picked(stdscr, [(path, disk)]) if disk else f"{path[-1]}: не найден диск"
+        elif key in KEY_OPEN:
+            if path not in expanded:
+                expanded.add(path)
+            elif child:
+                cur = min(cur + 1, len(rows) - 1)
+        elif key in KEY_BACK:
+            if len(path) == 1:
+                return "back"
+            if path in expanded:
+                expanded.discard(path)
+            else:
+                cur = next((i for i, r in enumerate(rows) if r[0] == path[:-1]), cur)
+        elif key == "r":
+            return "rescan"
+        elif key == "/" or (key == "\x1b" and query):
+            q = prompt(stdscr, "/") if key == "/" else ""
+            if not q:
+                query, matches, ok, expanded = "", [], None, set(root_open)
+                target = path
+            else:
+                # каждое слово запроса должно входить в имя (без учёта регистра)
+                words = q.lower().split()
+                found = [p for p in order if all(wd in p[-1].lower() for wd in words)]
+                if found:
+                    query, matches = q, found
+                    ok, anc = make_filter(matches)
+                    expanded = set(root_open) | anc   # сразу показываем совпадения
+                    cur, top = 0, 0
+                    target = found[0]
+                else:
+                    msg = f"«{q}»: ничего не найдено"
+        elif key in ("n", "N") and matches:
+            target = next_match(matches, pos, path, 1 if key == "n" else -1)
+
+        if target:
+            for i in range(1, len(target)):
+                expanded.add(target[:i])
+            rows = flatten(tree, expanded, ok)
+            cur = next((i for i, r in enumerate(rows) if r[0] == target), cur)
+
+
+def app(stdscr, items):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    stdscr.keypad(True)
+    init_colors(stdscr)
+    s = load_state().get(SORT_KEY, {})            # сохранённая сортировка
+    if isinstance(s, dict) and s.get("mode") in SORT_MODES:
+        SORT["mode"], SORT["rev"] = s["mode"], bool(s.get("rev"))
+    try:
+        prune_cache(cache_dir())
+    except (OSError, RuntimeError):
+        pass
+    mkey = f"{SSH_HOST}:__menu__"                  # запомненная папка в главном меню
+    last = load_state().get(mkey)
+    cur = items.index(last) if last in items else 0
+    while True:
+        name, cur = menu(stdscr, items, cur)
+        if not name:
+            return
+        save_state(mkey, name)
+        while True:
+            while AUTO_RESCAN:                   # итог перемещения, пока были в меню
+                NOTES.append(AUTO_RESCAN.pop(0))
+            show_message(stdscr, "Сканирую...")
+            try:
+                tree, disks, sizes, devices = build_tree([name])
+            except RuntimeError as e:
+                show_error(stdscr, e)
+                break
+            if not tree:
+                show_error(stdscr, f"{name}: пусто или недоступно")
+                break
+            res = browse(stdscr, tree, disks, sizes, devices, name)
+            PV.reset()                           # уходим из дерева — убираем картинку
+            if res == "rescan":
+                continue
+            if res != "back":
+                return
+            break
+
+
+def main():
+    where = SSH_HOST or "локально"
+    try:
+        items = get_items()
+    except RuntimeError as e:
+        print(f"Не удалось выполнить команду ({where}): {e}", file=sys.stderr)
+        sys.exit(1)
+    if not items:
+        print("Ничего не найдено")
+        return
+    try:
+        curses.wrapper(app, items)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        PV.close()
+
+
+if __name__ == "__main__":
+    main()
