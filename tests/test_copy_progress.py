@@ -1,4 +1,6 @@
 """Black-box test of the background copy worker with a fake rsync executable."""
+
+from diskmap_lib import operations
 import os
 import sys
 import time
@@ -21,7 +23,7 @@ def test_start_copy_updates_progress_from_rsync_output(dm, tmp_path, monkeypatch
     monkeypatch.setenv(
         "PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
     )
-    dm.SSH_HOST = ""
+    operations.SSH_HOST = ""
 
     destination = tmp_path / "destination"
     plan = [
