@@ -164,26 +164,77 @@ def prune_cache(d, limit=CACHE_LIMIT, age=CACHE_AGE):
         if now - mtime > age or total > limit:
             _unlink(p)
 
-def fetch_to_cache(remote, dst, timeout):
+def fetch_to_cache(remote, dst, timeout, cancelled=None):
+    """Атомарно скачивает файл по SSH; при cancelled() останавливает и ssh, и его потомков."""
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), prefix=".part-")
+    argv = ["ssh", *SSH_OPTS, SSH_HOST, f"cat -- {shlex.quote(remote)}"]
+    proc = None
     try:
-        with os.fdopen(fd, "wb") as f:
-            p = subprocess.run(
-                ["ssh", *SSH_OPTS, SSH_HOST, f"cat -- {shlex.quote(remote)}"],
-                stdout=f, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=timeout,
+        with os.fdopen(fd, "wb") as f, tempfile.TemporaryFile() as errf:
+            proc = subprocess.Popen(
+                argv, stdout=f, stderr=errf, stdin=subprocess.DEVNULL,
+                start_new_session=True,
             )
-            if p.returncode:
-                msg = p.stderr.decode(errors="surrogateescape").strip()
-                raise RuntimeError(msg or f"cat вернул код {p.returncode}")
+            deadline = time.monotonic() + timeout if timeout is not None else None
+            while proc.poll() is None:
+                if cancelled is not None and cancelled():
+                    _signal(proc, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        _signal(proc, signal.SIGKILL)
+                        proc.wait()
+                    raise InterruptedError("загрузка отменена")
+
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    _signal(proc, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        _signal(proc, signal.SIGKILL)
+                        proc.wait()
+                    raise subprocess.TimeoutExpired(argv, timeout)
+
+                try:
+                    proc.wait(timeout=min(0.1, remaining) if remaining is not None else 0.1)
+                except subprocess.TimeoutExpired:
+                    pass
+
+            # Не публикуем файл, если отмена пришла одновременно с завершением ssh.
+            if cancelled is not None and cancelled():
+                raise InterruptedError("загрузка отменена")
+
+            if proc.returncode:
+                errf.seek(0)
+                msg = errf.read().decode(errors="surrogateescape").strip()
+                raise RuntimeError(msg or f"cat вернул код {proc.returncode}")
         os.replace(tmp, dst)              # атомарно; готовый файл всегда целый
     except BaseException:
+        if proc is not None and proc.poll() is None:
+            _signal(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
         _unlink(tmp)
         raise
 
 # ---------- процессы ----------
 
 def reap(procs):
-    threading.Thread(target=lambda: [p.wait() for p in procs], daemon=True).start()
+    """Дожидается фоновых проигрывателей и удаляет завершившиеся из PLAYING."""
+    def wait_and_forget():
+        for p in procs:
+            try:
+                p.wait()
+            finally:
+                try:
+                    PLAYING.remove(p)
+                except ValueError:
+                    pass
+
+    threading.Thread(target=wait_and_forget, daemon=True).start()
 
 def playing_now():
     return any(p.poll() is None for p in PLAYING)
@@ -259,15 +310,21 @@ def spawn_player(argv, label, cleanup=()):
     PLAYING.append(p)
 
     def watch():
-        rc = p.wait()
-        if rc > 0:                        # <0 — наш SIGTERM/SIGKILL, не ошибка
-            hint = _error_line(log) if log else ""
-            note = f"{label}: mpv код {rc}" + (f" — {hint}" if hint else "")
-            if log and KEEP_LOG:
-                note += f" [лог: {log}]"
-            NOTES.append(note)
-        for f in (*cleanup, *([log] if log and not KEEP_LOG else [])):
-            _unlink(f)
+        try:
+            rc = p.wait()
+            if rc > 0:                    # <0 — наш SIGTERM/SIGKILL, не ошибка
+                hint = _error_line(log) if log else ""
+                note = f"{label}: mpv код {rc}" + (f" — {hint}" if hint else "")
+                if log and KEEP_LOG:
+                    note += f" [лог: {log}]"
+                NOTES.append(note)
+        finally:
+            for f in (*cleanup, *([log] if log and not KEEP_LOG else [])):
+                _unlink(f)
+            try:
+                PLAYING.remove(p)
+            except ValueError:
+                pass
 
     threading.Thread(target=watch, daemon=True).start()
     return ""

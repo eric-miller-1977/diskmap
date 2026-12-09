@@ -63,6 +63,7 @@ def launch_viewer(targets, message):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if err:
         return err
+    PLAYING.append(p)
     reap([p])
     return message
 
@@ -117,8 +118,14 @@ def view_many(stdscr, items):
 
             try:
                 if not (os.path.isfile(dst) and os.path.getsize(dst)):
-                    fetch_to_cache(remote, dst, FETCH_TIMEOUT)
+                    fetch_to_cache(remote, dst, FETCH_TIMEOUT, cancelled=cancel.is_set)
+                if cancel.is_set():
+                    return
                 targets[i] = dst
+            except InterruptedError:
+                if not cancel.is_set():
+                    state["errors"].append("загрузка прервана")
+                return
             except Exception as e:       # noqa: BLE001
                 state["errors"].append(str(e))
 
