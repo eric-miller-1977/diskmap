@@ -174,7 +174,7 @@ def test_cache_dir_creates_private_directory(tmp_path, monkeypatch):
 def test_cache_dir_rejects_symlink(tmp_path, monkeypatch):
     target = tmp_path / "target"
     target.mkdir()
-    cache = tmp_path / "cache"
+    cache = tmp_path / "diskmap"
     cache.symlink_to(target, target_is_directory=True)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
 
