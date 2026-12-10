@@ -21,9 +21,6 @@ def browse_timeout(preview=False, extracting=False, playing=False, sticky_until=
         waits.append(min(remaining, 1000))
     return min(waits) if waits else -1
 
-def scroll(cur, top, view):
-    return min(max(top, cur - view + 1), cur)
-
 def state_path():
     base = os.environ.get("XDG_STATE_HOME") or os.path.join(
         os.path.expanduser("~"), ".local", "state")

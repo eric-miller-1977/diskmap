@@ -8,6 +8,11 @@ def first_disk(disks, path):
     ds = disks.get(path)
     return min(ds) if ds else None
 
+def scroll(cur, top, view):
+    """Сдвигает верхнюю строку так, чтобы курсор оставался в видимой области."""
+    return min(max(top, cur - view + 1), cur)
+
+
 def navigate(key, cur, n, view):
     """Новая позиция курсора для клавиш перемещения, иначе None."""
     if key in KEY_DOWN:
